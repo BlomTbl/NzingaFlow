@@ -29,10 +29,12 @@ NzingaFlow simulates water quality in drinking water distribution networks using
   - [MsxReactionSystem](#msxreactionsystem)
   - [MsxSimulation & MsxNativeLib](#msxsimulation--msxnativelib)
   - [Stability Functions](#stability-functions)
+  - [Hydraulics: extended-period run or snapshots](#hydraulics-extended-period-run-or-snapshots)
   - [Flow reversal dead band and external inflow](#flow-reversal-dead-band-and-external-inflow)
   - [merge\_segments](#merge_segments)
 - [Advanced Usage](#advanced-usage)
 - [Wall Reactions](#wall-reactions)
+- [Getting reliable results](#getting-reliable-results)
 - [FAQ](#faq)
 - [Glossary](#glossary)
 
@@ -49,9 +51,9 @@ NzingaFlow simulates water quality in drinking water distribution networks using
 - **Leakage modelling** — proportional volume loss per segment without contaminant ingress (v1.1.0)
 - **MSX reaction system** — EPANET-MSX 2.0 compatible multi-species reaction layer (v1.1.0)
 - **MSX native library bridge** — direct ctypes binding to `libepanetmsx` (EPANET-MSX 2.0); runs an existing `.msx` file unchanged through the official C solver; native libraries bundled for Linux/Windows (introduced in v1.2.0; functional with bundled binaries since v1.2.2)
-- **Valve topology support** — PRV, PSV, PBV, TCV, FCV, GPV and PCV included in transport via `include_valves=True` (v1.2.1)
+- **Valves and pumps in transport** — PRV, PSV, PBV, TCV, FCV, GPV, PCV and pumps pass water (zero-length elements, crossed within the same time step); closed ones block. On by default (`include_valves=True`, `include_pumps=True`)
 - **Tanks** — mass-conserving CSTR model with implicit Euler integration (unconditionally stable); tanks absorb arriving segments and release water to their outflow pipes as new segments. `FIFO` or `LIFO` in `[MIXING]` keeps the tank content as parcels instead (oldest or newest water leaves first); `2COMP` falls back to `MIXED` with a warning
-- **Extended Period Simulation (EPS)** — automatic hydraulic updates every `hyd_dt` seconds
+- **Extended Period Simulation (EPS)** — follows EPANET's own extended-period simulation (`hydraulics='eps'`): tank levels carry over and controls switch as in EPANET; hydraulics are updated every `hyd_dt` and at EPANET's own moments
 - **Full geochemistry** — optional PhreeqPython/PHREEQC integration
 - **CFL stability check** — automatic warning and `recommended_dt()`
 - **Mass balance tracking** — via `MassBalanceTracker` (opt-in)
@@ -89,6 +91,8 @@ python -c "import epynet.solver"   # must run without error
 ```
 
 Without this step, `import nzingaflow` raises an ImportError with this explanation.
+
+In CI or on a machine without an SSH key, use HTTPS with a token that can read the repository: `pip install "epynet @ git+https://<token>@github.com/<org>/epynet.git@v2.0.0"`. In your own project's `requirements.txt` or `pyproject.toml`, list the same direct reference (`epynet @ git+…@v2.0.0`) before `nzingaflow`; plain `epynet>=2.0` cannot be resolved from PyPI.
 
 **Step 2 — NzingaFlow.**
 
@@ -134,7 +138,9 @@ pytest
 import numpy as np
 from nzingaflow import NzingaFlowSolver, EPSRunner
 
-solver = NzingaFlowSolver("network.inp", n_species=1)
+# R1 is fed below via inject_schedule; switch off the automatic feed from
+# [SOURCES] so R1 is not fed twice (see Automatic reservoir sources).
+solver = NzingaFlowSolver("network.inp", n_species=1, auto_reservoir_sources=False)
 
 # Optional: trigger Numba JIT compilation before the simulation (~1 s once)
 solver.warmup_numba()
@@ -154,12 +160,13 @@ results = runner.run(
     verbose=True,
 )
 # results.shape == (n_steps, node_count, 1)
+df = runner.to_dataframe(results)   # pandas: rows = time [h], columns = nodes
 ```
 
 ### Multi-species
 
 ```python
-solver = NzingaFlowSolver("network.inp", n_species=2)
+solver = NzingaFlowSolver("network.inp", n_species=2, auto_reservoir_sources=False)  # R1 is fed via inject_schedule, so no automatic reservoir feed
 solver.warmup_numba()   # optional: trigger JIT compilation before the simulation
 runner = EPSRunner(solver, qual_dt=5.0, hyd_dt=300.0, duration=86400.0)
 
@@ -341,10 +348,14 @@ NzingaFlowSolver(
     temperature:      float | None = None,     # water temperature [°C] (v1.1.0)
     leakage_fraction: float = 0.0,             # fractional pipe flow loss (v1.1.0)
     wall_mode:        str   = 'two_film',      # 'two_film' or 'direct' (v1.1.0)
-    include_valves:   bool  = False,           # include valves in transport topology (v1.2.1)
-    skip_short_valves: bool = True,            # open short valves are skipped (include_valves=True)
+    include_valves:   bool  = True,            # valves in transport topology (False was the default up to 1.3.1)
+    skip_short_valves: bool = True,            # open short valves/pumps are crossed within the step
     cache_links:      bool  = False,           # cache link data in the hydraulic model
     reversal_deadband: float = 1e-5,           # flow-reversal dead band [m³/s], see below
+    auto_reservoir_sources: bool = True,       # feed reservoirs from [SOURCES]/initial quality
+    include_pumps:    bool  = True,            # pumps in transport topology
+    hydraulics:       str   = 'eps',           # 'eps' (EPANET extended period) or 'snapshot'
+    stagnant_flow:    float | None = None,     # [m³/s]; None = EPANET's Q_STAGNANT, 0 = off
 )
 ```
 
@@ -363,8 +374,11 @@ NzingaFlowSolver(
 | `temperature` | `float \| None` | Water temperature [°C]. Activates Arrhenius correction on D_mol (`Ea≈17 kJ/mol`) and θ=1.047 correction on k_wall (Rossman 2000). `None` = Rossman 1994-compatible (no correction). *(v1.1.0)* |
 | `leakage_fraction` | `float` | Fraction of pipe flow lost as leakage (0.0–1.0). Each segment loses proportional volume per timestep; concentration remains constant. Typically 0.05–0.20 for distribution networks. *(v1.1.0)* |
 | `wall_mode` | `str` | `'two_film'` (default): EPANET-compatible series resistance `k_eff = k_f·k_w/(k_f+k_w)`. `'direct'`: k_wall is already k_eff — use when k_wall comes from direct calibration rather than EPANET. *(v1.1.0)* |
-| `include_valves` | `bool` | When `True`, valves (PRV, PSV, PBV, FCV, TCV, GPV, PCV) are included in the transport topology. EPANET always solves hydraulics for valves correctly; this option ensures NzingaFlow also computes residence time and species transport across them. Default `False` for backward compatibility. *(v1.2.1)* |
-| `skip_short_valves` | `bool` | When `include_valves=True`, open short valves are skipped in the transport topology. *(v1.2.1)* |
+| `include_valves` | `bool` | When `True` (default), valves (PRV, PSV, PBV, FCV, TCV, GPV, PCV) are included in the transport topology. With `False` transport stops at every valve: water that would pass a valve does not get through. `False` was the default up to 1.3.1. |
+| `skip_short_valves` | `bool` | Open valves and running pumps shorter than the distance water travels in one step (`L < v·dt`) are crossed within the same step. Not at a split or a mixing node (two or more inflows): the water then waits one step and is mixed there. Closed valves and pumps block. |
+| `include_pumps` | `bool` | When `True` (default), pumps are included in the transport topology as zero-length elements; a closed pump blocks. With `False` transport stops at every pump (the only behaviour up to 1.3.1). |
+| `hydraulics` | `str` | `'eps'` (default): EPANET's extended-period simulation. `'snapshot'`: every time solved on its own from the initial conditions (up to 1.3.1); warns on networks with tanks or controls. See [Hydraulics](#hydraulics-extended-period-run-or-snapshots). |
+| `stagnant_flow` | `float \| None` | Flow [m³/s] below which a link is stagnant (no transport, no weight in mixing). `None` = EPANET's value (≈ 3.15e-7 m³/s); `0` = off. |
 | `cache_links` | `bool` | Cache link data in the hydraulic model (see `HydraulicModel`). Default `False`. |
 | `reversal_deadband` | `float` | Flow-reversal dead band [m³/s]: pipes with a flow magnitude below this value keep their previous direction. Default `1e-5`; `0` disables it. See [Flow reversal dead band](#flow-reversal-dead-band-and-external-inflow). |
 | `auto_reservoir_sources` | `bool` | When `True` (default), reservoirs with head > 0 are fed automatically from `[SOURCES]`. Set to `False` if you already feed reservoirs with `inject()`. See [Automatic reservoir sources](#automatic-reservoir-sources) |
@@ -373,16 +387,17 @@ NzingaFlowSolver(
 
 | Method | Return type | Description |
 |---|---|---|
-| `step(dt, decay_k, merge_interval=10, merge_tol=1e-6, check_cfl=False, merge_span=1.0)` | `ndarray (node_count, n_species)` | Execute one water quality time step |
-| `update_hydraulics(simtime=0)` | `None` | Recompute hydraulics; detects flow reversals and rebuilds routing caches |
+| `step(dt, decay_k, merge_interval=10, merge_tol=1e-6, check_cfl=False, merge_span=1.0, merge_growth=2.0)` | `ndarray (node_count, n_species)` | Execute one water quality time step. `merge_growth`: also merge as soon as the segment count has grown by this factor since the last merge (`None` = off) |
+| `update_hydraulics(simtime=0)` | `None` | Hydraulic state at `simtime` (with `hydraulics='eps'`: the EPANET period containing it); detects flow reversals and rebuilds routing caches. Inside the same period it changes nothing |
+| `next_hydraulic_change()` | `float \| None` | End of the current EPANET hydraulic period [s] (`hydraulics='eps'`); `EPSRunner` updates the hydraulics there |
 | `set_initial_quality(node_quality, simtime=0, dt=None)` | `None` | Fill every pipe with one segment carrying the concentrations of its upstream node (EPANET-MSX `[QUALITY]` style) and initialise tanks from their node concentration. With `track_mass=True` the initial mass is booked as injection. `dt` [s] (quality step) splits each pipe into segments of about v·dt so that the initial water arrives at the right times; without `dt` each pipe keeps one segment and a warning is issued. Call before `EPSRunner.run()` |
 | `warmup_numba()` | `None` | Trigger Numba JIT compilation before the simulation (call once after init) |
 | `inject(node_uid, C_vector, volume)` | `None` | Inject from a node, distributed proportionally over outgoing pipes |
 | `inject_pipe(pipe_uid, C_vector, volume, x=0.0)` | `None` | Inject directly into a pipe at position `x` [m] |
 | `booster_inject(node_uid, C_set, flow_frac=1.0)` | `None` | Fix concentration at a set value on outgoing pipes |
-| `check_stability(dt, decay_k, warn=True)` | `dict` | CFL and reaction stability check |
+| `check_stability(dt, decay_k, warn=True)` | `dict` | CFL and reaction stability check; warns about CFL only with wall reactions (see FAQ) |
 | `recommended_dt(decay_k)` | `float` | Maximum stable time step [s] |
-| `mass_balance()` | `dict \| None` | Mass balance report incl. tank mass and leakage (requires `track_mass=True`) |
+| `mass_balance()` | `dict \| None` | Mass balance report incl. tank mass, leakage and the mixing correction (requires `track_mass=True`) |
 | `geochem_report(C_vec)` | `dict` | LSI, saturation indices, pH (requires `geochem`) |
 
 **Attributes**
@@ -412,6 +427,8 @@ EPSRunner(
 )
 ```
 
+With `hydraulics='eps'` the hydraulics are also updated at EPANET's own moments (tank full or empty, control switching), at the first quality step at or after that moment. `hyd_dt` smaller than EPANET's hydraulic step does no harm: an update inside the same period changes nothing.
+
 #### `EPSRunner.run()`
 
 ```python
@@ -428,8 +445,14 @@ run(
     verbose:          bool  = False,
     record_every:     int   = 1,        # store every n-th quality step
     merge_span:       float | None = 1.0,  # None = no span limit
+    merge_growth:     float | None = 2.0,  # merge when the segment count doubled (None = off)
+    split_at_hydraulic_change: bool = True,  # split a step at a hydraulic change inside it
 ) -> ndarray  # shape: (n_steps // record_every, node_count, n_species)
 ```
+
+**Segment growth: `merge_growth`.** On dense grids with many splits the segment count can grow by a factor per step faster than `merge_interval` keeps up with. With `merge_growth=2.0` the solver also merges as soon as the count has doubled since the last merge (floor: 1000 segments). On a 70×70 grid (4,901 nodes, 9,661 pipes, 4 h at 60 s) the maximum fell from 1.73 million to 45,000 segments and the run time from 53 s to 3–4 s, with unchanged results on Net1/2/3 and a real 228-node network.
+
+**Sub-steps: `split_at_hydraulic_change`.** With `hydraulics='eps'` EPANET has its own moments (tank full/empty, controls). When one falls strictly inside a quality step, the step is split there: first to that moment, then `update_hydraulics()`, then the rest. At `qual_dt=300` this lowered the mean difference with EPANET on Net3 from 0.65 to 0.50.
 
 **Memory: `record_every`.** By default `run()` stores the node concentrations after every quality step: `n_steps × node_count × n_species × 8` bytes. With a small `qual_dt` that is most of the memory (24 h at 10 s on a 27,000-node network: 1.9 GB). `record_every=int(3600 / qual_dt)` keeps only hourly values, and `time_axis()` follows. On that network the stored values were identical and the run time unchanged, and peak memory fell from 2081 MB to 334 MB. Steps that do not complete an interval are not stored.
 
@@ -477,6 +500,14 @@ t_hours = runner.time_axis(unit="h")   # "s", "min", or "h"
 
 `results[i]` is the state *after* quality step `i`, so it belongs to `t = (i + 1)·qual_dt`: the axis starts at `qual_dt`, not at 0. The number of steps is `floor(duration / qual_dt)`, computed with a small tolerance so float noise (`0.3 / 0.1 = 2.9999…`) does not drop a step.
 
+#### `EPSRunner.to_dataframe()`
+
+```python
+df = runner.to_dataframe(results, species=0, nodes=None, unit="h")
+```
+
+A pandas DataFrame of one species: rows are `time_axis(unit)` (index name `tijd [h]`), columns are node names (all, or the ones in `nodes`). Pass the result of the latest `run()`. Requires pandas (`pip install nzingaflow[pandas]`).
+
 ---
 
 ### HydraulicModel
@@ -485,12 +516,18 @@ Low-level EPANET coupling via epynet. Normally instantiated internally by `Nzing
 
 ```python
 HydraulicModel(inp_path: str, include_pumps: bool = False, include_valves: bool = False,
-               cache_links: bool = False, reversal_deadband: float = 1e-5)
+               cache_links: bool = False, reversal_deadband: float = 1e-5,
+               mode: str = 'snapshot', stagnant_flow: float = 0.0)
 ```
 
 | Method | Description |
 |---|---|
-| `solve(simtime=0)` | Solve hydraulics for one EPS time step [s]; memoized — re-solving the same `simtime` is a no-op |
+| `solve(simtime=0)` | `mode='snapshot'`: steady state at `simtime` from the initial conditions; memoized. `mode='eps'`: moves EPANET's extended-period simulation on to the period containing `simtime` (an earlier time restarts at 0). Returns `True` if the state changed |
+| `period()` | `(start, end)` [s] of the current hydraulic period (`mode='eps'`); `end` is EPANET's next moment, `None` at the end |
+| `get_tank_volumes()` | Tank volumes [m³] at the start of the period, read right after solving |
+| `get_closed_mask()` | Valves and pumps with status CLOSED, read right after solving |
+| `get_pump_mask()` / `get_valve_mask()` | Which links are pumps / valves |
+| `dynamic_elements()` | What makes a time depend on the previous ones, e.g. `['3 tank(s)', '6 control(s)']` |
 | `close()` | Close the underlying EPANET hydraulic session (`EN_closeH`). Idempotent; a later `solve()` reopens it automatically |
 | `get_topology()` | Returns `(pipe_start, pipe_end, pipe_length, pipe_area, node_count, pipe_ids, node_names)` — cached; `pipe_length` in m (converted from ft for US flow units) |
 | `get_topology_with_reversal()` | Topology with pipe_start/end corrected for actual flow direction |
@@ -913,6 +950,23 @@ lib.close()
 
 ---
 
+### Hydraulics: extended-period run or snapshots
+
+`NzingaFlowSolver(hydraulics='eps')` (the default since this release) follows EPANET's own extended-period simulation. `update_hydraulics(t)` (and therefore `EPSRunner`) moves the EPANET clock on to the hydraulic period that contains `t`. Tank levels carry over and simple and rule-based controls switch exactly as in EPANET. EPANET inserts extra moments when a tank fills or empties or a control switches; `EPSRunner` updates the hydraulics at those moments too (`solver.next_hydraulic_change()`), in addition to every `hyd_dt`. A call inside the same period changes nothing, so the tank volume of the tank model is not reset. A time before the current period restarts the simulation at 0. A run longer than the duration in the `.inp` extends `EN_DURATION`; `close()` restores it.
+
+`hydraulics='snapshot'` is the behaviour up to 1.3.1: every time is solved on its own as a steady state with the pattern start shifted to `t`. Every call starts again from the initial tank levels and link statuses of the `.inp`, and time-based controls are not shifted. That is exact for networks **without tanks and controls**. For other networks the solver warns, because the results are wrong: on Net3 (3 tanks, 2 pumps, 6 controls) a tracer then differed from EPANET by 60 mg/L on average for 40–100 mg/L sources.
+
+Measured against EPANET (quality step 10 s, conservative tracer, NzingaFlow `qual_dt=60` s, mean absolute difference at the junctions, hours 6 to the end):
+
+| Network | 1.3.1 (`include_valves=True`) | now | EPANET mean |
+|---|---|---|---|
+| Net1 (1 tank, 1 pump, 2 controls) | 0.49 | 0.0002 | 0.99 |
+| Net2 (1 tank, source on a junction) | 0.027 | 0.002 | 0.56 |
+| Net3 (3 tanks, 2 pumps, 6 controls) | 60.3 | 0.20 | 61.3 |
+| FRL-10 (32 valves, no tanks) | 0.025 | 0.002 | 0.58 |
+
+Links with `|Q|` below `stagnant_flow` (default EPANET's own threshold, 0.005 gpm ≈ 3.15e-7 m³/s) are treated as stagnant: no transport and no weight in node mixing, as in EPANET.
+
 ### Flow reversal dead band and external inflow
 
 Pipes whose flow magnitude is below `reversal_deadband` [m³/s] keep their previous flow direction. Without this, nearly stagnant water flips direction every hydraulic step and the segments are mirrored each time. The default `1e-5` m³/s is the value that gave the best agreement with EPANET on `wst.inp`. Set `reversal_deadband=0` to restore the previous behaviour.
@@ -991,10 +1045,11 @@ mb = solver.mass_balance()
 #   "in_tanks":      ndarray,   # mass currently stored in tanks
 #   "bulk_decay":    ndarray,   # cumulative bulk decay loss
 #   "wall_decay":    ndarray,   # cumulative wall decay loss
-#   "outflow":       ndarray,   # mass that left via sink nodes
+#   "outflow":       ndarray,   # mass that left via sink nodes and demand on other nodes
 #   "leakage":       ndarray,   # mass lost through leakage (leakage_fraction)
+#   "mixing":        ndarray,   # mass difference from flow-weighted node mixing (counts as input)
 #   "accounted":     ndarray,   # in_system + in_tanks + decay + outflow + leakage
-#   "balance_error": ndarray,   # |injected − accounted| / injected per species
+#   "balance_error": ndarray,   # |injected + mixing − accounted| / injected per species
 #   "ok":            bool,      # True if error < 1%
 # }
 ```
@@ -1193,20 +1248,37 @@ solver = NzingaFlowSolver("network.inp", n_species=1, k_wall=k_wall, wall_mode='
 
 > `k_wall = 0` disables wall reactions regardless of flow velocity.
 
+## Getting reliable results
+
+NzingaFlow is checked against EPANET's own quality solver (`tests/test_epanet_referentie.py`; Net1, Net2, Net3 and random networks with tanks, pumps and valves). These settings give results that agree with EPANET:
+
+1. **Hydraulics:** keep the defaults `hydraulics='eps'`, `include_valves=True`, `include_pumps=True`. With `'snapshot'` tank levels, controls and pump switching within an hour are missed.
+2. **Sources:** feed each reservoir once — either the automatic feed from `[SOURCES]`/initial quality (`auto_reservoir_sources=True`, default) or your own `inject()`/`inject_schedule` with `auto_reservoir_sources=False`, not both. Set the start state with `set_initial_quality()`, or from the INP.
+3. **Quality step:** `qual_dt` of 30–60 s is accurate for typical distribution networks; 300 s still works (on Net3 the mean difference grows from 0.1 to 0.5, on a concentration range of 40–100) but sharp fronts smear out. With wall reactions, use `recommended_dt()`.
+4. **Sub-steps:** keep `EPSRunner.run(split_at_hydraulic_change=True)` (default): a quality step that contains a hydraulic change (tank full/empty, control) is split at that moment.
+5. **Long runs on large networks:** keep `merge_growth=2.0` (default). Segments are merged as soon as their number has doubled since the last merge, which keeps memory and run time bounded on dense grids.
+6. **Check the mass balance:** construct the solver with `track_mass=True` and look at `solver.mass_balance()`: `balance_error` should be at rounding level and `|mixing| / injected` small (up to about 0.1 % in the tested networks).
+7. **Compare where it matters:** compare the first hours with EPANET for one or two nodes (`EN_QUALSTEP` small, e.g. 10 s). Differences come from the start state, sources or `qual_dt`, not from the transport scheme.
+
+Stagnant pipes: below `stagnant_flow` (default EPANET's `Q_STAGNANT` ≈ 3.2e-7 m³/s) a pipe counts as stagnant; the water stays in place and only reacts.
+
 ---
 
 ## FAQ
 
-**Q: The simulation raises a CFL warning. What should I do?**
+**Q: The simulation raises a time-step warning. What should I do?**
 
-Use `solver.recommended_dt()` to compute the optimal time step and pass it as `qual_dt` to `EPSRunner`.
+`qual_dt` larger than `L/v` of the shortest pipe (CFL) is *not* an instability for this solver: a segment runs through short pipes within one step (cascade, with the remaining travel time). The solver therefore only warns about CFL when wall reactions are active, because the wall decay of a step is charged to the pipe where the segment was at the start of that step. A step that is too large for the reaction rate always gives a warning. In both cases `solver.recommended_dt()` gives a safe step. For accuracy, see [Getting reliable results](#getting-reliable-results).
+
+If you see *"A segment ran through more than 256 pipes in one time step"*, `qual_dt` is far too large for the network: choose a smaller step.
 
 **Q: The mass balance error exceeds 1%. What are possible causes?**
 
-- The time step is too large (CFL violation)
+- The time step is too large for the reaction rate (see the time-step warning)
 - Geochemistry is active: non-linear reactions are not tracked by the linear mass balance
 - You call `MassBalanceTracker.record_step()` yourself without `decay_loss=` — decay is then only estimated from the previous step's mass (the solver itself measures it exactly)
 - `balance_error` is relative to the injected mass, including the initial mass from `set_initial_quality()`; a run that never injects anything reports 0
+- Node mixing weighs the inflowing pipes by flow (as EPANET does), not by the volume of the segments that happen to arrive in that step. The resulting mass difference is booked separately as `mass_balance()["mixing"]` and counts as input, so `balance_error` closes to rounding error (~1e-14). In the tested networks `|mixing| / injected` stayed at or below about 0.1 % over 24–72 h. Weighting by arriving volume conserves mass by construction, but was tested and agrees far worse with EPANET (Net3: 13 instead of 0.1 mean absolute difference), so it is not offered
 
 **Q: How do I get the best performance?**
 
@@ -1241,14 +1313,14 @@ Pass `leakage_fraction` to `NzingaFlowSolver`. A value of `0.12` means 12% of th
 
 **Q: Are pumps simulated?**
 
-Pumps are excluded by default (`include_pumps=False`). You can include them via `HydraulicModel("net.inp", include_pumps=True)`, though this is only meaningful when residence time inside the pump is relevant.
+Yes, since this release (`include_pumps=True`, default). A running pump passes water within the same time step (it has no length); a closed pump blocks. Up to 1.3.1 pumps were left out of the transport topology, so no water got past a pump: on Net1 and Net3, where all supply passes pumps, the network stayed at its initial quality.
 
 **Q: Are valves included in the transport calculation?**
 
-Not by default (`include_valves=False`). EPANET always solves hydraulics for valves correctly, but NzingaFlow traditionally excluded them from the Lagrangian transport topology. With `include_valves=True` all EPANET valve types (PRV, PSV, PBV, FCV, TCV, GPV, PCV) are treated as short pipe elements, so residence time and species transport are computed across them as well. This is particularly relevant when a valve is the sole connection between two network segments.
+Yes, by default since this release (`include_valves=True`). All EPANET valve types (PRV, PSV, PBV, FCV, TCV, GPV, PCV) are zero-length elements that water crosses within the same time step; closed valves block. Up to 1.3.1 the default was `False`, which stops all transport at a valve; pass `include_valves=False` only to reproduce old results.
 
 ```python
-solver = NzingaFlowSolver("network.inp", include_valves=True)
+solver = NzingaFlowSolver("network.inp")   # valves and pumps included
 ```
 
 **Q: How do I interpret the Langelier Saturation Index (LSI)?**
@@ -1288,6 +1360,10 @@ solver = NzingaFlowSolver("network.inp", include_valves=True)
 ## Changelog
 
 ### Unreleased
+
+**Improvements after Review 2.** Splits are vectorised and segments are also merged when their number doubles (`merge_growth`), which makes dense grids more than ten times faster; a quality step is split at a hydraulic change inside it; the mass balance books the mixing correction and closes exactly; the CFL warning only appears with wall reactions; `EPSRunner.to_dataframe()`; reference tests against EPANET. See CHANGELOG.md.
+
+**Review 2 — pumps and valves in transport, EPANET's extended-period run, demand withdrawal.** Pumps pass water (`include_pumps=True`), valves are included by default (`include_valves=True`), the hydraulics follow EPANET's extended-period simulation (`hydraulics='eps'`), demand leaves the network at every node, segments no longer shoot unmixed through mixing nodes or skip the mixing behind a valve, nodes behind skipped valve chains and reservoirs with a source report the right concentration. See CHANGELOG.md for details and the comparison with EPANET.
 
 **Bugfix batch 2 — overshoot at pipe transitions, tank inflow, CFL, mass balance, EPS step count**
 

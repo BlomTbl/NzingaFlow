@@ -56,7 +56,10 @@ class NzingaFlowSolver:
     Tanks             Massabehoudend CSTR-model (impliciet Euler, stabiel voor grote dt):
                       nemen aankomende segmenten op en geven water als nieuwe
                       segmenten af aan hun uitgaande leidingen.
-    EPS               Hydraulica bijgewerkt via update_hydraulics(simtime).
+    EPS               Hydraulica volgt de tijdsimulatie van EPANET (hydraulics='eps'):
+                      update_hydraulics(simtime) zet de EPANET-klok door; tanks
+                      en controls zoals in EPANET.
+    Pompen/afsluiters Elementen zonder lengte in het transport (standaard aan).
     Splitsingen       Segmenten proportioneel opgesplitst naar debiet.
     Auto-resize       SegmentStore verdubbelt capaciteit automatisch.
     Stabiliteitscheck CFL + reactie-dt gecontroleerd bij initialisatie en stap.
@@ -87,11 +90,14 @@ class NzingaFlowSolver:
         temperature: float | None = None,
         leakage_fraction: float = 0.0,
         wall_mode: str = "two_film",
-        include_valves: bool = False,
+        include_valves: bool = True,
         skip_short_valves: bool = True,
         cache_links: bool = False,
         reversal_deadband: float = 1e-5,
         auto_reservoir_sources: bool = True,
+        include_pumps: bool = True,
+        hydraulics: str = "eps",
+        stagnant_flow: float | None = None,
     ):
         """
         Parameters
@@ -118,12 +124,28 @@ class NzingaFlowSolver:
                 Gebruik als k_wall uit EPANET-kalibratie komt.
             'direct' — k_wall is al k_eff: k_vol=k_wall·4/D, geen filmweerstand.
                 Gebruik als k_wall al een effectieve waarde is.
-        include_valves    : als True worden afsluiters (PRV, PSV, TCV, FCV, GPV,
-                            PCV) meegenomen in de transporttopologie.  EPANET lost
-                            de hydraulica voor afsluiters altijd correct op; deze
-                            optie zorgt dat NzingaFlow de verblijftijd en het
-                            stoftransport over afsluiters ook berekent.
-                            Standaard False voor achterwaartse compatibiliteit.
+        include_valves    : als True (standaard) worden afsluiters (PRV, PSV, TCV,
+                            FCV, GPV, PCV) meegenomen in de transporttopologie.
+                            Met False stopt het transport bij elke afsluiter: water
+                            dat een afsluiter zou passeren komt er niet doorheen.
+                            Tot en met 1.3.1 was False de standaard.
+        include_pumps     : als True (standaard) gaan pompen mee in de
+                            transporttopologie, als element zonder lengte: water
+                            gaat er in dezelfde tijdstap doorheen (zie
+                            skip_short_valves); een gesloten pomp blokkeert.
+                            Met False stopt het transport bij elke pomp (tot en
+                            met 1.3.1 het enige gedrag).
+        hydraulics        : 'eps' (standaard) of 'snapshot'.
+            'eps' — de tijdsimulatie van EPANET: update_hydraulics(t) zet de
+                EPANET-klok door tot de hydraulische periode waarin t valt.
+                Tankniveaus lopen door en controls schakelen zoals in EPANET.
+            'snapshot' — elk tijdstip los als stationaire toestand vanaf de
+                begincondities (tankniveaus beginnen steeds opnieuw, tijdcontrols
+                schuiven niet mee). Exact zonder tanks en controls; tot en met
+                1.3.1 het enige gedrag. Bij tanks of controls volgt een waarschuwing.
+        stagnant_flow     : debiet [m³/s] waaronder een link stilstaat (geen
+                            transport, geen gewicht in de menging). None =
+                            EPANET's waarde (0,005 gpm ≈ 3,15e-7 m³/s); 0 = uit.
         cache_links       : link-objectlijst niet na elke hydraulische oplossing opnieuw
                             opbouwen (zie HydraulicModel).  Zelfde resultaten, sneller
                             bij grote netwerken.  Standaard False.
@@ -140,7 +162,7 @@ class NzingaFlowSolver:
                             extra tijdstap te verliezen.  Gesloten afsluiters (status
                             CLOSED of debiet ≈ 0) worden NOOIT overgeslagen en blokkeren.
         """
-        from .hydraulics import HydraulicModel
+        from .hydraulics import EPANET_Q_STAGNANT_M3S, HydraulicModel
         from .segments import SegmentStore
         from .stability import MassBalanceTracker
 
@@ -157,13 +179,28 @@ class NzingaFlowSolver:
                     f"kunnen afwijken van EPANET.",
                     stacklevel=2,
                 )
+        if hydraulics not in ("eps", "snapshot"):
+            raise ValueError(f"hydraulics moet 'eps' of 'snapshot' zijn, niet {hydraulics!r}")
         self.hyd = HydraulicModel(
             inp_path,
             include_valves=include_valves,
+            include_pumps=include_pumps,
             cache_links=cache_links,
             reversal_deadband=reversal_deadband,
+            mode=hydraulics,
+            stagnant_flow=EPANET_Q_STAGNANT_M3S if stagnant_flow is None else stagnant_flow,
         )
         self.hyd.solve()
+        if hydraulics == "snapshot":
+            _dyn = self.hyd.dynamic_elements()
+            if _dyn:
+                _warnings.warn(
+                    f"hydraulics='snapshot' rekent elk tijdstip los, maar dit netwerk "
+                    f"heeft {', '.join(_dyn)}: tankvolumes beginnen dan elke "
+                    f"hydraulische stap opnieuw bij het beginniveau en controls "
+                    f"schakelen niet op het juiste moment. Gebruik hydraulics='eps'.",
+                    stacklevel=2,
+                )
 
         (
             self.pipe_start,
@@ -230,11 +267,22 @@ class NzingaFlowSolver:
         # Hiermee wordt het dominante pad in _handle_exits volledig vectorized.
         self._node_type: np.ndarray | None = None  # (node_count,) int32
         self._node_out0: np.ndarray | None = None  # (node_count,) int32
+        self._node_pass: np.ndarray | None = None  # (node_count,) doorlaatfactor, zie routing-cache
+        self._node_mixing: np.ndarray | None = None  # (node_count,) bool, mengende knoop
+        # Splitsingen: gevectoriseerd (False) of de oude lus per segment (True,
+        # alleen voor vergelijking; PhreeqSolutionMode gebruikt altijd de lus).
+        self._split_loop: bool = False
+        self._demand_out_mass: np.ndarray | None = None  # massa via verbruik deze stap
 
         # Externe instroom op knopen met negatieve vraag (EPANET). Concentratie
         # van het ingevoerde water per knoop; standaard 0 (zoals EPANET zonder
         # SOURCE). Zie set_source_quality().
         self._node_demand: np.ndarray | None = None  # (node_count,) m³/s, + = uit
+        # Al bij de start: update_hydraulics(0) daarna verandert niets meer (zelfde
+        # toestand) en zou de knoopvraag anders pas na de eerste wissel bekend zijn.
+        _get_demand0 = getattr(self.hyd, "get_node_demand", None)
+        if _get_demand0 is not None:
+            self._node_demand = _get_demand0()
         self._ext_C: np.ndarray | None = None  # (node_count, n_species)
         # PhreeqSolutionMode: PHREEQC-oplossingnummer van externe instroom per knoop
         # (zie set_source_solution). Ontbreekt een nummer, dan de achtergrondoplossing.
@@ -274,14 +322,21 @@ class NzingaFlowSolver:
         self._velocity: np.ndarray | None = None
         self._reversed: np.ndarray | None = None  # (n_pipes,) bool — t.o.v. EPANET-definitie
         # Afsluiters overslaan (zie skip_short_valves)
-        self._skip_short_valves = bool(skip_short_valves) and include_valves
+        self._skip_short_valves = bool(skip_short_valves) and (include_valves or include_pumps)
         self._valve_mask = (
             self.hyd.get_valve_mask() if include_valves else np.zeros(n_pipes, dtype=bool)
         )
+        self._pump_mask = (
+            self.hyd.get_pump_mask() if include_pumps else np.zeros(n_pipes, dtype=bool)
+        )
+        # Concentratie van reservoirbronnen op dit moment (EPANET rapporteert die
+        # als reservoirkwaliteit); gevuld door _auto_inject_reservoirs().
+        self._res_C_now: dict[int, np.ndarray] = {}
         self._valve_closed = np.zeros(n_pipes, dtype=bool)
         self._skip_mask = np.zeros(n_pipes, dtype=bool)
         self._skip_target = np.arange(n_pipes, dtype=np.int32)
         self._skip_time = np.zeros(n_pipes, dtype=np.float64)
+        self._skip_pass = np.ones(n_pipes, dtype=np.float64)
         self._skip_dt = -1.0
         # Corrigeer start/end voor de initiële stromingsrichting vóór routing-caches.
         self._apply_flow_reversal()
@@ -301,6 +356,7 @@ class NzingaFlowSolver:
             geochem.register_protected(self._tank_parcel_solutions)
 
         self._step_counter = 0
+        self._n_after_merge = 0  # aantal segmenten na de laatste merge (merge_growth)
         self._last_dt: float = 1.0  # bijgehouden per step()-aanroep; gebruikt door booster_inject()
 
         # ── Pre-allocatie van herbruikbare werkbuffers ────────────────────────
@@ -421,7 +477,7 @@ class NzingaFlowSolver:
                     continue
                 idx = self.node_index.get(uid)
                 if idx is None:
-                    raise KeyError(f"set_initial_quality: onbekende knoopnaam {uid!r}")
+                    raise self._unknown_node(uid, "set_initial_quality: ")
                 C_node[idx] = np.asarray(c_vec, dtype=np.float64)
         else:
             C_node = np.asarray(node_quality, dtype=np.float64)
@@ -517,11 +573,21 @@ class NzingaFlowSolver:
 
         Detecteert automatisch flow reversals en past pipe_start, pipe_end
         en _node_outpipes aan zodat advectie altijd in de juiste richting loopt.
+
+        Met hydraulics='eps' (standaard) is dit de toestand van EPANET's
+        tijdsimulatie in de hydraulische periode waarin simtime valt; een
+        aanroep binnen dezelfde periode verandert niets. Zie
+        next_hydraulic_change() voor het einde van de periode.
         """
-        self.hyd.solve(simtime=simtime)
+        changed = self.hyd.solve(simtime=simtime)
         # Kwaliteitsklok volgt de hydraulische tijd (patronen van automatische bronnen);
         # binnen een hydraulische stap telt step() er dt bij op.
         self._qual_clock = float(simtime)
+        if changed is False:
+            # Zelfde hydraulische toestand (zelfde tijdstip, of bij hydraulics='eps'
+            # dezelfde EPANET-periode): niets opnieuw opbouwen. Vooral de tankvolumes
+            # niet terugzetten: die lopen binnen de periode in het tankmodel door.
+            return
         self._flow = None
         self._velocity = None
         # Knoopvraag is optioneel: een hydraulische bron zonder get_node_demand()
@@ -551,6 +617,28 @@ class NzingaFlowSolver:
             self._tank_V = new_V
             self._rebuild_tank_pipe_cache()
         self._rebuild_node_routing_cache()
+        # Links zonder lengte (afsluiters, pompen) bevatten geen water: wat er
+        # uitkomt is wat de bovenstroomse knoop nu heeft. Zonder dit gebruikt de
+        # knoopmenging na een richtingswissel of het aanslaan van een pomp de
+        # oude uitlaatwaarde (bv. de beginkwaliteit) tot er water doorheen gaat.
+        if self._pipe_out_C is not None and self._node_C_hold is not None:
+            zl = self.pipe_length <= 0.0
+            if zl.any():
+                self._pipe_out_C[zl] = self._node_C_hold[self.pipe_start[zl]]
+
+    def next_hydraulic_change(self) -> float | None:
+        """
+        Tijdstip [s] waarop de hydraulica opnieuw moet worden bijgewerkt: het
+        einde van de huidige EPANET-periode (hydraulics='eps'). EPANET voegt
+        zelf extra momenten in als een tank vol of leeg raakt of een control
+        schakelt. None bij hydraulics='snapshot' of aan het einde.
+        EPSRunner gebruikt dit naast hyd_dt.
+        """
+        period = getattr(self.hyd, "period", None)
+        if period is None:
+            return None
+        end = period()[1]
+        return None if end is None else float(end)
 
     def _combined_exp_needs_rebuild(self, dt: float, decay_k: np.ndarray) -> bool:
         """
@@ -642,6 +730,22 @@ class NzingaFlowSolver:
 
         self._reversed = reversed_mask.copy()
 
+    def _unknown_node(self, node_uid, prefix: str = "") -> KeyError:
+        """KeyError voor een onbekende knoopnaam, met de dichtstbijzijnde namen."""
+        import difflib
+
+        names = list(getattr(self, "node_names", []) or [])
+        strs = [str(n) for n in names]
+        same_case = [n for n in strs if n.lower() == str(node_uid).lower()]
+        close = same_case + [
+            c
+            for c in difflib.get_close_matches(str(node_uid), strs, n=3, cutoff=0.5)
+            if c not in same_case
+        ]
+        close = close[:3]
+        hint = f" Bedoelde je: {', '.join(repr(c) for c in close)}?" if close else ""
+        return KeyError(f"{prefix}onbekende knoopnaam {node_uid!r}.{hint}")
+
     def _get_hydraulics(self) -> tuple:
         if self._flow is None:
             self._flow, self._velocity, self._reversed = self.hyd.get_hydraulic_state()
@@ -667,6 +771,10 @@ class NzingaFlowSolver:
             return
 
         diam = np.sqrt(4 * self.pipe_area / np.pi)  # m
+        # Links zonder lengte (afsluiters, pompen) hebben geen wand; een pomp heeft
+        # ook diameter 0, wat 4/D = oneindig zou geven (en alle massa vernietigen).
+        no_wall = (self.pipe_length <= 0.0) | (diam <= 0.0)
+        diam = np.where(diam > 0.0, diam, 1.0)
 
         if self._wall_mode == "direct":
             # k_wall is al k_eff — geen filmweerstand berekenen.
@@ -675,6 +783,7 @@ class NzingaFlowSolver:
             if self._temperature is not None:
                 k_w *= 1.047 ** (self._temperature - 20.0)
             self._k_wall_vol = k_w * (4.0 / diam[:, np.newaxis])
+            self._k_wall_vol[no_wall] = 0.0
             return
 
         # two_film (standaard): serieweerstand film + wandreactie
@@ -690,6 +799,7 @@ class NzingaFlowSolver:
             pipe_length=self.pipe_length,
             temperature=self._temperature,
         )
+        self._k_wall_vol[no_wall] = 0.0
 
     # ── Tijdstap-stabiliteitscontrole ─────────────────────────────────────────
 
@@ -698,18 +808,40 @@ class NzingaFlowSolver:
         Controleer CFL en reactie-stabiliteit voor de opgegeven tijdstap.
 
         Returns een rapport-dict; zie stability.check_dt() voor inhoud.
+
+        Een CFL-overschrijding (dt > L/v in de kortste leiding) is voor deze solver
+        geen instabiliteit: een segment doorloopt korte leidingen binnen één stap
+        (cascade, met de resterende reistijd). Er volgt daarom alleen een
+        waarschuwing als er wandreacties zijn: het wandverval van een stap wordt
+        toegerekend aan de leiding waar het segment aan het begin van de stap is,
+        dus korte leidingen die het binnen de stap doorloopt tellen niet mee. Een
+        te grote stap voor de reactiesnelheid geeft wel altijd een waarschuwing.
         """
+        import warnings
+
         from .stability import check_dt
 
         _, vel = self._get_hydraulics()
-        return check_dt(
+        report = check_dt(
             dt,
             self.pipe_length,
             vel,
             np.asarray(decay_k, dtype=float),
             self._k_wall_vol,
-            warn=warn,
+            warn=False,
         )
+        if warn:
+            for v in report["violations"]:
+                if v.startswith("CFL"):
+                    kw = self._k_wall_vol
+                    if kw is None or not np.any(kw > 0.0):
+                        continue
+                    v = (
+                        v + "; met wandreacties tellen korte leidingen die een segment "
+                        "binnen één stap doorloopt niet mee voor het wandverval"
+                    )
+                warnings.warn(f"Tijdstap instabiliteit: {v}", RuntimeWarning, stacklevel=2)
+        return report
 
     def recommended_dt(self, decay_k) -> float:
         """Geeft de aanbevolen tijdstap terug op basis van CFL en reactie."""
@@ -802,9 +934,6 @@ class NzingaFlowSolver:
 
         flow, _ = self._get_hydraulics()
         for name, ni, strength, values, pstep, pstart in self._res_sources:
-            vol = float(flow[self.pipe_start == ni].sum()) * float(dt)
-            if vol <= 0.0:
-                continue
             if strength is None:
                 # Geen bron: vaste beginkwaliteit van het reservoir (zoals EPANET)
                 c = (
@@ -814,6 +943,10 @@ class NzingaFlowSolver:
                 )
             else:
                 c = np.array([strength * pattern_multiplier(values, t, pstep, pstart)])
+                self._res_C_now[ni] = c
+            vol = float(flow[self.pipe_start == ni].sum()) * float(dt)
+            if vol <= 0.0:
+                continue
             self._in_auto_inject = True
             try:
                 self.inject(name, c, vol)
@@ -836,7 +969,7 @@ class NzingaFlowSolver:
         """
         node_idx = self.node_index.get(node_uid)
         if node_idx is None:
-            raise KeyError(f"Onbekende knoopnaam: '{node_uid}'")
+            raise self._unknown_node(node_uid)
         if (
             not self._in_auto_inject
             and any(src[1] == node_idx for src in self._res_sources)
@@ -947,7 +1080,7 @@ class NzingaFlowSolver:
         """
         node_idx = self.node_index.get(node_uid)
         if node_idx is None:
-            raise KeyError(f"Onbekende knoopnaam: '{node_uid}'")
+            raise self._unknown_node(node_uid)
 
         out = self._node_outpipes.get(node_idx, [])
         if not out:
@@ -1020,6 +1153,7 @@ class NzingaFlowSolver:
         check_cfl: bool = False,
         merge_span: float | None = 1.0,
         merge_rel_tol: float = 0.0,
+        merge_growth: float | None = 2.0,
     ) -> np.ndarray:
         """
         Voer één kwaliteitstijdstap uit.
@@ -1051,6 +1185,11 @@ class NzingaFlowSolver:
         merge_span     : samenvoegen alleen als de span van het paar blijft
                          onder merge_span·v·dt. None of 0 schakelt de
                          positie-voorwaarde niet in (oud, niet aanbevolen).
+        merge_growth   : ook samenvoegen (los van merge_interval) zodra het aantal
+                         segmenten sinds de laatste merge met deze factor is gegroeid.
+                         Bij een fijnmazig net verdubbelt elke splitsing het aantal
+                         segmenten; zonder deze grens liep het op een grid van 4.900
+                         knopen in 10 stappen op tot 1,7 miljoen. None = uit.
 
         Returns
         -------
@@ -1096,6 +1235,10 @@ class NzingaFlowSolver:
 
         if self._geochem is not None:
             pipe_diam = np.sqrt(4 * self.pipe_area / np.pi)
+            # Links zonder lengte (afsluiters, pompen) hebben geen wand: oneindige
+            # diameter geeft wandoppervlak/volume 0 (een pomp heeft diameter 0, wat
+            # in MsxReactionSystem 4/1e-6 m⁻¹ zou geven).
+            pipe_diam = np.where(self.pipe_length <= 0.0, np.inf, pipe_diam)
             _, velocity = self._get_hydraulics()
             self._geochem.apply_geochemistry(
                 self.segments,
@@ -1240,7 +1383,10 @@ class NzingaFlowSolver:
         #    span ≤ merge_span·v·dt (punt 2). Zo blijft de aankomsttijd binnen
         #    ~één tijdstap van de werkelijke.
         self._step_counter += 1
-        if self._step_counter % merge_interval == 0:
+        merge_due = self._step_counter % merge_interval == 0
+        if not merge_due and merge_growth is not None and merge_growth > 0.0:
+            merge_due = self.segments.n > merge_growth * max(self._n_after_merge, 1000)
+        if merge_due:
             if self._geochem is not None and hasattr(self._geochem, "sol_ids"):
                 # merge_segments() herschikt/compacteert store-rijen volledig
                 # (lexsort + reductie) zonder enige sol_ids-remap-hook. Voor
@@ -1260,9 +1406,13 @@ class NzingaFlowSolver:
                     max_span=span,
                     rel_tol=merge_rel_tol,
                 )
+            self._n_after_merge = self.segments.n
 
         # 9. Massabalans
         if self._tracker:
+            if self._demand_out_mass is not None:
+                self._tracker.record_outflow_mass(self._demand_out_mass)
+                self._demand_out_mass = None
             self._tracker.record_step(
                 self.segments,
                 decay_k,
@@ -1343,6 +1493,18 @@ class NzingaFlowSolver:
         stille 1000.0-fallback, voor élke tank, ongeacht het echte volume.
         """
         from . import units as _u
+
+        # Uit de toestand van de laatste solve(): bij hydraulics='eps' staat
+        # EPANET na het oplossen al op de volgende periode (EN_nextH), dus het
+        # live volume zou het volume aan het EINDE van de periode zijn.
+        get_vol = getattr(self.hyd, "get_tank_volumes", None)
+        if callable(get_vol):
+            try:
+                vols = np.asarray(get_vol(), dtype=np.float64)
+            except RuntimeError:
+                vols = None
+            if vols is not None and len(vols) == len(self._tank_nodes):
+                return vols.copy()
 
         # EPANET geeft tankvolume in ft³ bij US-flow-eenheden (net als lengte in ft).
         get_units = getattr(self.hyd, "_get_flow_units", None)
@@ -1663,7 +1825,7 @@ class NzingaFlowSolver:
         """
         idx = self.node_index.get(node_uid)
         if idx is None:
-            raise KeyError(f"set_source_quality: onbekende knoopnaam {node_uid!r}")
+            raise self._unknown_node(node_uid, "set_source_quality: ")
         if self._ext_C is None:
             self._ext_C = np.zeros((self.node_count, self.n_species), dtype=np.float64)
         self._ext_C[idx] = np.asarray(C_vector, dtype=np.float64)
@@ -1678,7 +1840,7 @@ class NzingaFlowSolver:
         """
         idx = self.node_index.get(node_uid)
         if idx is None:
-            raise KeyError(f"set_source_solution: onbekende knoopnaam {node_uid!r}")
+            raise self._unknown_node(node_uid, "set_source_solution: ")
         self._ext_sol[int(idx)] = int(sol_num)
 
     def _ext_solution_for(self, nd: int) -> int:
@@ -1878,7 +2040,13 @@ class NzingaFlowSolver:
         nd = self.pipe_end[self.segments.pipe[idx]]
         sel = idx[mixed_nodes[nd]]
         if sel.size:
-            self.segments.C[sel] = node_C[self.pipe_end[self.segments.pipe[sel]]]
+            new_C = node_C[self.pipe_end[self.segments.pipe[sel]]]
+            if self._tracker:
+                # De menging weegt naar debiet, niet naar het volume dat deze stap
+                # aankomt: het verschil in massa apart boeken (report: 'mixing').
+                vol = self.segments.volume[sel][:, np.newaxis]
+                self._tracker.record_mixing(((new_C - self.segments.C[sel]) * vol).sum(axis=0))
+            self.segments.C[sel] = new_C
 
     def _release_external(
         self,
@@ -1905,9 +2073,15 @@ class NzingaFlowSolver:
             w = w / w.sum()
             C_nd = node_C[nd]
             mixed = self._phreeq_mixed_number(int(nd))  # na apply_mixing: knoopoplossing
+            f_nd = float(self._node_pass[nd]) if self._node_pass is not None else 1.0
             for p, wp in zip(outs, w):
                 tp = int(self._skip_target[p]) if self._skip_target is not None else int(p)
-                self.segments.add(pipe=tp, x=0.0, volume=float(ext_V[nd] * wp), C_vector=C_nd)
+                if tp != int(p):
+                    self._mark_skipped([p], C_nd[np.newaxis, :])
+                f_p = f_nd * float(self._skip_pass[p])
+                self.segments.add(pipe=tp, x=0.0, volume=float(ext_V[nd] * wp * f_p), C_vector=C_nd)
+                if self._tracker and f_p < 1.0:
+                    self._tracker.record_outflow_mass(C_nd * ext_V[nd] * wp * (1.0 - f_p))
                 if mixed is not None and hasattr(self._geochem, "sol_ids"):
                     self._geochem.on_segment_added(
                         self.segments.n - 1, self._geochem.copy_solution(mixed)
@@ -1935,6 +2109,9 @@ class NzingaFlowSolver:
             for _name, _ni, _strength, *_rest in self._res_sources:
                 if _strength is None:
                     self._node_C_hold[_ni] = self._res_init_C[_ni]
+                elif _ni in self._res_C_now:
+                    # Reservoir met bron: EPANET rapporteert de bronconcentratie.
+                    self._node_C_hold[_ni] = self._res_C_now[_ni]
         arr = getattr(self, "_arrived_nodes", None)
         self.node_arrived = (
             arr.copy() if arr is not None and arr.shape == (nc,) else np.zeros(nc, dtype=bool)
@@ -1965,6 +2142,22 @@ class NzingaFlowSolver:
             act = [p for p in outs if flow[p] > self._FLOW_EPS]
             active[nd] = act if act else list(outs)
         self._node_active_out = active
+        # CSR van de actieve uitgangen per knoop, aflopend naar debiet (zelfde
+        # volgorde als sorted(out, key=-flow) in de splitslus), plus de som.
+        ptr = np.zeros(nc + 1, dtype=np.int64)
+        for nd in range(nc):
+            ptr[nd + 1] = ptr[nd] + len(active[nd])
+        outs_csr = np.zeros(int(ptr[-1]), dtype=np.int64)
+        tot = np.zeros(nc, dtype=np.float64)
+        for nd in range(nc):
+            a_nd = active[nd]
+            if a_nd:
+                srt = sorted(a_nd, key=lambda p: -flow[p])
+                outs_csr[ptr[nd] : ptr[nd + 1]] = srt
+                tot[nd] = sum(flow[p] for p in srt)
+        self._split_ptr = ptr
+        self._split_out = outs_csr
+        self._split_tot = tot
         node_type = np.array([len(active[i]) for i in range(nc)], dtype=np.int32)
         node_out0 = np.array(
             [max(active[i], key=lambda p: flow[p]) if active[i] else 0 for i in range(nc)],
@@ -1980,6 +2173,34 @@ class NzingaFlowSolver:
         self._is_tank_node = is_tank
         self._node_type = node_type
         self._node_out0 = node_out0
+
+        # Doorlaatfactor per knoop: het deel van het aankomende water dat de
+        # knoop via de uitgaande leidingen verlaat, f = Q_uit / (Q_in + Q_ext).
+        # De rest is het verbruik (vraag) van de knoop en verlaat het net. Zonder
+        # deze factor hield een segment bij doorgang zijn volle volume, waardoor
+        # het watervolume in de leidingen bij elke verbruikende knoop groeide
+        # (op Net2 na 12 uur 1,9x de leidinginhoud) en tanks te veel instroom kregen.
+        n_pipes = len(self.pipe_ids)
+        f_act = np.where(flow[:n_pipes] > self._FLOW_EPS, flow[:n_pipes], 0.0)
+        q_in = np.zeros(nc, dtype=np.float64)
+        np.add.at(q_in, self.pipe_end, f_act)
+        q_out = np.zeros(nc, dtype=np.float64)
+        np.add.at(q_out, self.pipe_start, f_act)
+        q_ext = np.zeros(nc, dtype=np.float64)
+        if self._node_demand is not None and len(self._node_demand) == nc:
+            q_ext = np.maximum(-np.asarray(self._node_demand, dtype=np.float64), 0.0)
+        den = q_in + q_ext
+        with np.errstate(divide="ignore", invalid="ignore"):
+            f_pass = np.where(den > 0.0, np.clip(q_out / den, 0.0, 1.0), 1.0)
+        f_pass[is_tank] = 1.0
+        self._node_pass = f_pass
+        # Mengende knopen: twee of meer stromende instromen, of externe instroom.
+        # Daar moet elk aankomend segment de knoopmenging ondergaan: een segment
+        # mag er niet binnen dezelfde stap doorheen schieten (cascade of
+        # overgeslagen afsluiter), anders houdt het zijn eigen concentratie.
+        n_in = np.zeros(nc, dtype=np.int32)
+        np.add.at(n_in, self.pipe_end[f_act > 0.0], 1)
+        self._node_mixing = ((n_in >= 2) | (q_ext > 0.0)) & ~is_tank
 
     # ── Overshoot-carry bij leidingovergang ───────────────────────────────────
 
@@ -1997,8 +2218,10 @@ class NzingaFlowSolver:
 
         Overslaan als de afsluiter open is (status ≠ CLOSED, debiet > _FLOW_EPS)
         én korter is dan de afstand per tijdstap (L < v·dt).  Alleen over een
-        doorgaande knoop (precies één actieve uitgang); bij een splitsing of
-        eindknoop stroomafwaarts blijft de afsluiter gewoon staan.
+        doorgaande knoop (precies één actieve uitgang) die niet mengt; bij een
+        splitsing, een mengende knoop (twee of meer instromen) of een eindknoop
+        stroomafwaarts blijft de afsluiter gewoon staan.  Pompen worden op
+        dezelfde manier behandeld (lengte 0).
         _skip_target[p] = eerste niet-overgeslagen leiding vanaf p, en
         _skip_time[p]   = de tijd [s] die het segment onderweg in de
         overgeslagen afsluiters doorbrengt (L/v, 0 bij lengte 0).
@@ -2008,12 +2231,14 @@ class NzingaFlowSolver:
         n_pipes = len(self.pipe_ids)
         tgt = np.arange(n_pipes, dtype=np.int32)
         tsk = np.zeros(n_pipes, dtype=np.float64)
+        fpass = np.ones(n_pipes, dtype=np.float64)
         skip = np.zeros(n_pipes, dtype=bool)
-        if self._skip_short_valves and self._valve_mask.any():
+        zero_len = self._valve_mask | self._pump_mask
+        if self._skip_short_valves and zero_len.any():
             flow, vel = self._get_hydraulics()
             self._valve_closed = self.hyd.get_closed_mask()
             skip = (
-                self._valve_mask
+                zero_len
                 & ~self._valve_closed
                 & (flow > self._FLOW_EPS)
                 & (self.pipe_length < vel * dt)
@@ -2027,21 +2252,26 @@ class NzingaFlowSolver:
                         skip[cur]
                         & (self._node_type[self.pipe_end[cur]] == 1)
                         & ~self._is_tank_node[self.pipe_end[cur]]
+                        & ~self._node_mixing[self.pipe_end[cur]]
                     )
                     if not sel.any():
                         break
                     tsk[sel] += t_own[cur[sel]]
+                    # het segment passeert de knoop aan het eind van de overgeslagen link
+                    fpass[sel] *= self._node_pass[self.pipe_end[cur[sel]]]
                     tgt[sel] = self._node_out0[self.pipe_end[cur[sel]]]
         self._skip_mask = skip
         self._skip_target = tgt
         self._skip_time = tsk
+        self._skip_pass = fpass
         self._skip_dt = dt
 
     def skip_info(self) -> dict:
-        """Diagnostiek: aantal afsluiters, gesloten en (in de laatste stap) overgeslagen."""
+        """Diagnostiek: aantal afsluiters en pompen, gesloten en (in de laatste stap) overgeslagen."""
         return {
             "n_valves": int(self._valve_mask.sum()),
-            "n_closed": int((self._valve_mask & self._valve_closed).sum()),
+            "n_pumps": int(self._pump_mask.sum()),
+            "n_closed": int(((self._valve_mask | self._pump_mask) & self._valve_closed).sum()),
             "n_skipped": int(self._skip_mask.sum()),
             "dt": self._skip_dt,
         }
@@ -2100,6 +2330,50 @@ class NzingaFlowSolver:
             self._pipe_out_alk[int(p)] = alk
             self._pipe_out_ct[int(p)] = so.total_element("C")
 
+    def _withdraw(self, seg_idx, factor) -> None:
+        """
+        Vermenigvuldig het volume van segmenten met de doorlaatfactor van de
+        knoop (of keten van knopen) die ze passeren; het verschil is verbruik
+        en verlaat het net (geboekt als uitstroom in de massabalans).
+        """
+        seg_idx = np.asarray(seg_idx, dtype=np.int64)
+        factor = np.asarray(factor, dtype=np.float64)
+        if seg_idx.size == 0 or np.all(factor >= 1.0):
+            return
+        vol = self.segments.volume[seg_idx]
+        removed = vol * (1.0 - factor)
+        if self._tracker:
+            m = (self.segments.C[seg_idx] * removed[:, np.newaxis]).sum(axis=0)
+            if self._demand_out_mass is None:
+                self._demand_out_mass = m
+            else:
+                self._demand_out_mass = self._demand_out_mass + m
+        self.segments.volume[seg_idx] = vol * factor
+
+    def _mark_skipped(self, first_p, C, seg_idx=None) -> None:
+        """
+        Geef de links die een segment overslaat (keten vanaf first_p tot
+        _skip_target[first_p]) de concentratie van dat segment als
+        uitlaatconcentratie. Anders zien de knopen achter een overgeslagen
+        afsluiter of pomp nooit een aankomst en blijven ze op hun beginwaarde
+        staan. seg_idx (optioneel) voor de chemie in PhreeqSolutionMode.
+        """
+        first_p = np.atleast_1d(np.asarray(first_p, dtype=np.int64))
+        if first_p.size == 0:
+            return
+        tgt = np.asarray(self._skip_target, dtype=np.int64)[first_p]
+        C = np.asarray(C, dtype=np.float64).reshape(first_p.size, -1)
+        cur = first_p.copy()
+        for _ in range(64):
+            act = cur != tgt
+            if not act.any():
+                break
+            if self._pipe_out_C is not None:
+                self._pipe_out_C[cur[act]] = C[act]
+            if seg_idx is not None:
+                self._record_pipe_out_chem(cur[act], np.asarray(seg_idx)[act])
+            cur[act] = self._node_out0[self.pipe_end[cur[act]]]
+
     def _cascade_thru(self, thru_idx, old_p, first_p, vel):
         """
         Verplaats doorgaande segmenten over de resterende reistijd van deze stap.
@@ -2107,9 +2381,10 @@ class NzingaFlowSolver:
         Na het verlaten van een pijp blijft er reistijd over. Die wordt op de
         volgende pijp gebruikt. Als de volgende pijp ook volledig wordt
         afgelegd en eindigt in een doorgaande knoop, gaat het segment door.
-        Stopt bij een splitsing, een eindknoop of een pijp die niet volledig
-        wordt afgelegd; daar blijft het segment aan het eind liggen en verlaat
-        het de leiding in de volgende stap (zoals voorheen).
+        Stopt bij een splitsing, een mengende knoop (twee of meer instromen:
+        daar moet het segment de knoopmenging ondergaan), een eindknoop of een
+        pijp die niet volledig wordt afgelegd; daar blijft het segment aan het
+        eind liggen en verlaat het de leiding in de volgende stap.
         """
         skip = self._skip_time[first_p]
         C_thru = self.segments.C[thru_idx].copy()  # concentratie per doorlopen segment
@@ -2130,7 +2405,11 @@ class NzingaFlowSolver:
             v = vel[p]
             dist = np.where(v > 1e-12, t_rem[active] * v, 0.0)
             end_nd = self.pipe_end[p]
-            through = (self._node_type[end_nd] == 1) & (~self._is_tank_node[end_nd])
+            through = (
+                (self._node_type[end_nd] == 1)
+                & (~self._is_tank_node[end_nd])
+                & (~self._node_mixing[end_nd])
+            )
             finish = (dist < L * (1.0 - self._CARRY_EPS)) | (~through) | (v <= 1e-12)
             fa = active[finish]
             out_p[fa] = p[finish]
@@ -2150,10 +2429,26 @@ class NzingaFlowSolver:
             # verbruik de reistijd en ga naar de volgende pijp
             t_rem[ca] = t_rem[ca] - self.pipe_length[cur[ca]] / vel[cur[ca]]
             nxt_first = self._node_out0[self.pipe_end[cur[ca]]]
+            # ook in de volgende pijpen van de keten kunnen links worden overgeslagen
+            self._mark_skipped(nxt_first, C_thru[ca], thru_idx[ca])
+            self._withdraw(
+                thru_idx[ca],
+                self._node_pass[self.pipe_end[cur[ca]]] * self._skip_pass[nxt_first],
+            )
             cur[ca] = self._skip_target[nxt_first]
             active = ca
         else:
             # Veiligheidsgrens bereikt: resterende segmenten aan het eind van hun pijp
+            if active.size and not getattr(self, "_warned_cascade", False):
+                import warnings
+
+                self._warned_cascade = True
+                warnings.warn(
+                    "Een segment doorliep in één tijdstap meer dan 256 leidingen; de rest "
+                    "van de reistijd gaat verloren. Kies een kleinere qual_dt.",
+                    RuntimeWarning,
+                    stacklevel=3,
+                )
             if active.size:
                 pa = cur[active]
                 out_p[active] = pa
@@ -2211,10 +2506,14 @@ class NzingaFlowSolver:
             # concentratie is het water dat er nu doorheen gaat (anders blijft de
             # knoop erachter op een verouderde waarde staan).
             skipped_p = new_p != first_p
-            if skipped_p.any() and self._pipe_out_C is not None:
-                self._pipe_out_C[first_p[skipped_p]] = self.segments.C[thru_idx[skipped_p]]
+            if skipped_p.any():
+                self._mark_skipped(
+                    first_p[skipped_p], self.segments.C[thru_idx[skipped_p]], thru_idx[skipped_p]
+                )
             # Een segment kan in één tijdstap over meerdere korte doorgaande pijpen
             # gaan; de rest-reistijd wordt door de keten gevolgd (zie _cascade_thru).
+            # verbruik op de knoop (en op de knopen achter overgeslagen links)
+            self._withdraw(thru_idx, self._node_pass[thru_nd] * self._skip_pass[first_p])
             new_p, x_new = self._cascade_thru(thru_idx, old_p, first_p, vel)
             self.segments.pipe[thru_idx] = new_p
             self.segments.x[thru_idx] = x_new
@@ -2253,8 +2552,17 @@ class NzingaFlowSolver:
             # remove() gebruikt swap-with-last waardoor indices kunnen zijn
             # verschoven. Herdetecteer splitsingen op basis van x >= L.
             n2 = self.segments.n
-            em2 = (self.segments.x[:n2] >= self.pipe_length[self.segments.pipe[:n2]]) & (
-                vel[self.segments.pipe[:n2]] > self._V_EPS
+            L2 = self.pipe_length[self.segments.pipe[:n2]]
+            x2 = self.segments.x[:n2]
+            # Een segment dat deze stap via de doorgaande route in een link zonder
+            # lengte (afsluiter, pomp) is gezet, staat op x = 0 = L: dat is geen
+            # aankomst. Zonder (L > 0 | x > 0) werd het hier meteen over de knoop
+            # erachter verdeeld en sloeg het de knoopmenging over (de knoop bleef
+            # de oude uitlaatwaarde van de afsluiter gebruiken).
+            em2 = (
+                (x2 >= L2)
+                & ((L2 > 0.0) | (x2 > 0.0))
+                & (vel[self.segments.pipe[:n2]] > self._V_EPS)
             )
             s_idx = np.where(em2)[0]
             s_pipe = self.segments.pipe[s_idx]
@@ -2263,6 +2571,17 @@ class NzingaFlowSolver:
             split_only = s_idx[s_type >= 2]
 
             use_phreeq = self._geochem is not None and hasattr(self._geochem, "sol_ids")
+            if not use_phreeq and not self._split_loop:
+                # Gevectoriseerd (zelfde rekenwerk als de lus hieronder, die alleen
+                # nog voor PhreeqSolutionMode nodig is: daar krijgt elk nieuw
+                # segment een eigen PHREEQC-kopie).
+                self._split_vectorized(split_only, flow, vel)
+                split_only = split_only[:0]
+            # Snelle paden: de splitslus draait per segment (bij een fijnmazig net
+            # miljoenen keren); alleen werk doen als er links worden overgeslagen.
+            skip_any = bool(self._skip_mask.any())
+            skip_pass = self._skip_pass
+            node_pass = self._node_pass
             for seg_i in split_only:
                 nd = int(self.pipe_end[self.segments.pipe[seg_i]])
                 out = self._node_active_out.get(nd, [])
@@ -2272,10 +2591,10 @@ class NzingaFlowSolver:
                 tot_flow = sum(flow[p] for p in out_s)
                 orig_vol = self.segments.volume[seg_i]
                 orig_C[:] = self.segments.C[seg_i]
-                if self._pipe_out_C is not None:
-                    for _p in out:
-                        if int(self._skip_target[_p]) != _p:
-                            self._pipe_out_C[_p] = orig_C
+                if skip_any:
+                    self._mark_skipped(
+                        np.asarray(out), np.repeat(orig_C[np.newaxis, :], len(out), axis=0)
+                    )
                 if use_phreeq:
                     self._record_pipe_out_chem(out, [seg_i] * len(out))
                 orig_sol = int(self._geochem.sol_ids[seg_i]) if use_phreeq else None
@@ -2294,20 +2613,110 @@ class NzingaFlowSolver:
                     if use_phreeq and orig_sol is not None:
                         self._geochem.sol_ids[seg_i] = self._geochem.copy_solution(orig_sol)
                     continue
-                self.segments.volume[seg_i] = orig_vol * flow[out_s[0]] / tot_flow
+                # Het verbruik van de knoop verlaat het net; de rest wordt naar
+                # debiet over de uitgangen verdeeld (en verliest het verbruik van
+                # knopen achter overgeslagen links).
+                f_nd = float(node_pass[nd])
+                if self._tracker and f_nd < 1.0:
+                    self._tracker.record_outflow_mass(orig_C * orig_vol * (1.0 - f_nd))
+                vol_nd = orig_vol * f_nd
+                self.segments.volume[seg_i] = vol_nd * flow[out_s[0]] / tot_flow
+                if skip_any and skip_pass[out_s[0]] < 1.0:
+                    self._withdraw([seg_i], [skip_pass[out_s[0]]])
                 for p in out_s[1:]:
                     tp = int(self._skip_target[p])
                     self.segments.add(
                         pipe=tp,
                         x=self._x_after_carry(max(t_excess - self._skip_time[p], 0.0), tp, vel),
-                        volume=orig_vol * flow[p] / tot_flow,
+                        volume=vol_nd * flow[p] / tot_flow,
                         C_vector=orig_C,
                     )
+                    if skip_any and skip_pass[p] < 1.0:
+                        self._withdraw([self.segments.n - 1], [skip_pass[p]])
                     if use_phreeq and orig_sol is not None:
                         copy_num = self._geochem.copy_solution(orig_sol)
                         self._geochem.on_segment_added(self.segments.n - 1, copy_num)
 
         return self._buf_exit_C[:n_out], self._buf_exit_V[:n_out]
+
+    def _split_vectorized(self, seg, flow, vel) -> None:
+        """
+        Verdeel segmenten die een splitsing bereiken over de uitgangen, in één
+        keer voor alle segmenten (zie de splitslus in _handle_exits voor de regels).
+        """
+        if seg.size == 0:
+            return
+        S = self.segments
+        seg = np.asarray(seg, dtype=np.int64)
+        nd = self.pipe_end[S.pipe[seg]].astype(np.int64)
+        ptr, outs, tot = self._split_ptr, self._split_out, self._split_tot
+        k = ptr[nd + 1] - ptr[nd]
+        has = k > 0
+        seg, nd, k = seg[has], nd[has], k[has]
+        if seg.size == 0:
+            return
+        C0 = S.C[seg].copy()
+        vol0 = S.volume[seg].copy()
+        old_p = S.pipe[seg].astype(np.int64)
+        skip_any = bool(self._skip_mask.any())
+        tgt_all = np.asarray(self._skip_target, dtype=np.int64)
+
+        # uitgangen per segment, platgeslagen (segmentvolgorde, dan debietvolgorde)
+        rep_seg = np.repeat(np.arange(seg.size), k)
+        start = np.repeat(ptr[nd], k)
+        within = np.arange(rep_seg.size) - np.repeat(np.cumsum(k) - k, k)
+        out_flat = outs[start + within]
+        if skip_any:
+            self._mark_skipped(out_flat, C0[rep_seg])
+
+        # resterende reistijd na het leidingeinde
+        v_old = vel[old_p]
+        excess = np.maximum(S.x[seg] - self.pipe_length[old_p], 0.0)
+        t_ex = np.where(v_old > 1e-12, excess / np.maximum(v_old, 1e-12), 0.0)
+
+        def carry(t, p_out):
+            tp = tgt_all[p_out]
+            tt = np.maximum(t - self._skip_time[p_out], 0.0)
+            x_new = np.minimum(tt * vel[tp], self.pipe_length[tp] * (1.0 - self._CARRY_EPS))
+            return tp, x_new
+
+        # eerste (grootste) uitgang: het segment zelf
+        p0 = outs[ptr[nd]]
+        tp0, x0 = carry(t_ex, p0)
+        S.pipe[seg] = tp0
+        S.x[seg] = x0
+
+        tot_nd = tot[nd]
+        pos = tot_nd > 0.0  # zonder uitgaand debiet: niet splitsen, volume behouden
+        f_nd = self._node_pass[nd]
+        vol_nd = vol0 * f_nd
+        if self._tracker:
+            dm = (C0[pos] * (vol0[pos] * (1.0 - f_nd[pos]))[:, np.newaxis]).sum(axis=0)
+            if np.any(dm != 0.0):
+                self._tracker.record_outflow_mass(dm)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            share0 = np.where(pos, flow[p0] / tot_nd, 1.0)
+        S.volume[seg] = np.where(pos, vol_nd * share0, vol0)
+        if skip_any:
+            sp0 = self._skip_pass[p0]
+            w = pos & (sp0 < 1.0)
+            if w.any():
+                self._withdraw(seg[w], sp0[w])
+
+        # overige uitgangen: nieuwe segmenten
+        extra = pos[rep_seg] & (within > 0)
+        if extra.any():
+            r = rep_seg[extra]
+            p = out_flat[extra]
+            tp, xn = carry(t_ex[r], p)
+            vol = vol_nd[r] * flow[p] / tot_nd[r]
+            n_before = S.n
+            S.add_many(tp, xn, vol, C0[r])
+            if skip_any:
+                sp = self._skip_pass[p]
+                w = sp < 1.0
+                if w.any():
+                    self._withdraw(n_before + np.where(w)[0], sp[w])
 
     # ── Hulpfuncties ──────────────────────────────────────────────────────────
 

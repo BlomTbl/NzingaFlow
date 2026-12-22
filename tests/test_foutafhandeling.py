@@ -29,8 +29,12 @@ def test_tankvolume_fout_geeft_runtimeerror(tank_inp, monkeypatch):
         raise ValueError("kapot")
 
     monkeypatch.setattr("nzingaflow.units.volume_to_m3", kapot)
+    # Het tankvolume wordt direct na het oplossen gelezen (bij hydraulics='eps'
+    # staat EPANET daarna al op de volgende periode): de fout komt bij de
+    # volgende hydraulische oplossing, niet als stille standaardwaarde.
+    solver.hyd.close()
     with pytest.raises(RuntimeError, match="T1"):
-        solver._get_tank_volumes()
+        solver.update_hydraulics(simtime=0)
 
 
 def test_afsluiterstatus_fout_geeft_runtimeerror(valve_inp, monkeypatch):
@@ -45,8 +49,10 @@ def test_afsluiterstatus_fout_geeft_runtimeerror(valve_inp, monkeypatch):
         raise ValueError("status onleesbaar")
 
     monkeypatch.setattr(type(klep), "status", property(kapot))
+    # De status wordt bij het oplossen gelezen (zie get_closed_mask): opnieuw oplossen.
+    hm.close()
     with pytest.raises(RuntimeError, match="afsluiter"):
-        hm.get_closed_mask()
+        hm.solve()
 
 
 def test_bronkwaliteit_fout_geeft_waarschuwing(valve_inp, monkeypatch):

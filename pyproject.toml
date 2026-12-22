@@ -57,7 +57,7 @@ msx = [
     "scipy>=1.10",   # alleen voor de solvers 'rk45' en 'radau' in MsxReactionSystem
 ]
 pandas = [
-    "pandas>=1.5",   # alleen voor MsxSimulationResult.to_dataframe()
+    "pandas>=1.5",   # alleen voor to_dataframe() (EPSRunner en MsxSimulationResult)
 ]
 dev = [
     "pytest>=7.0",

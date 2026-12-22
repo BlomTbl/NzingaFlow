@@ -125,6 +125,25 @@ class SegmentStore:
         self.n += 1
         self._csr_dirty = True
 
+    def add_many(self, pipe, x, volume, C) -> None:
+        """
+        Voeg k segmenten in één keer toe (zelfde betekenis als k keer add(), in
+        dezelfde volgorde). C heeft shape (k, n_species).
+        """
+        pipe = np.asarray(pipe)
+        k = int(pipe.shape[0])
+        if k == 0:
+            return
+        while self.n + k > self._capacity:
+            self._resize()
+        i, j = self.n, self.n + k
+        self.pipe[i:j] = pipe
+        self.x[i:j] = x
+        self.volume[i:j] = volume
+        self.C[i:j] = C
+        self.n = j
+        self._csr_dirty = True
+
     # ── Verwijderen ───────────────────────────────────────────────────────────
 
     def remove(self, indices) -> None:
