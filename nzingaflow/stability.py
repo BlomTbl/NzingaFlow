@@ -196,6 +196,7 @@ class MassBalanceTracker:
         self.wall_decay = np.zeros(n_species)
         self.outflow = np.zeros(n_species)
         self.leakage = np.zeros(n_species)
+        self.mixing = np.zeros(n_species)
         self._prev_mass = np.zeros(n_species)
         self._step = 0
 
@@ -211,6 +212,17 @@ class MassBalanceTracker:
     def record_tank_decay(self, mass) -> None:
         """Registreer verval in tanks (bulk)."""
         self.bulk_decay += np.asarray(mass, dtype=np.float64)
+
+    def record_mixing(self, mass) -> None:
+        """Massaverschil door de knoopmenging (naar debiet gewogen, niet naar het
+        volume dat in die stap aankomt). Positief = massa erbij. Over een lange run
+        middelt dit grotendeels uit; zie report()['mixing']."""
+        self.mixing += np.asarray(mass, dtype=np.float64)
+
+    def record_outflow_mass(self, mass) -> None:
+        """Massa die het net verlaat zonder als segment te verdwijnen (verbruik op
+        een doorgaande of splitsende knoop)."""
+        self.outflow += np.asarray(mass, dtype=np.float64)
 
     def record_leakage(self, mass) -> None:
         """Registreer massa die via lekkage het systeem verlaat."""
@@ -304,10 +316,13 @@ class MassBalanceTracker:
             in_tanks      : massa in tanks (als tank_mass opgegeven, anders 0)
             bulk_decay    : gecumuleerd bulkverlies (incl. tankverval)
             wall_decay    : gecumuleerd wandverlies
-            outflow       : massa via eindknopen verlaten
+            outflow       : massa via eindknopen en verbruik op knopen verlaten
             leakage       : massa verloren via lekkage
+            mixing        : massaverschil door de knoopmenging (naar debiet gewogen,
+                            niet naar het aankomende volume); telt mee als 'in'.
+                            Ter vergelijking: |mixing| / injected
             accounted     : in_system + in_tanks + verval + outflow + leakage
-            balance_error : |injected − accounted| / injected per stof
+            balance_error : |injected + mixing − accounted| / injected per stof
             ok            : True als error < 1% voor alle stoffen
         """
         in_sys = self.current_mass(store) if store is not None else np.zeros(self.n_species)
@@ -320,7 +335,7 @@ class MassBalanceTracker:
         accounted = (
             in_sys + in_tanks + self.bulk_decay + self.wall_decay + self.outflow + self.leakage
         )
-        total_in = self.injected
+        total_in = self.injected + self.mixing
 
         # Relatieve fout per stof
         with np.errstate(divide="ignore", invalid="ignore"):
@@ -338,6 +353,7 @@ class MassBalanceTracker:
             "wall_decay": self.wall_decay.copy(),
             "outflow": self.outflow.copy(),
             "leakage": self.leakage.copy(),
+            "mixing": self.mixing.copy(),
             "accounted": accounted,
             "balance_error": rel_err,
             "ok": bool((rel_err < 0.01).all()),
@@ -350,5 +366,6 @@ class MassBalanceTracker:
         self.wall_decay[:] = 0.0
         self.outflow[:] = 0.0
         self.leakage[:] = 0.0
+        self.mixing[:] = 0.0
         self._prev_mass[:] = 0.0
         self._step = 0

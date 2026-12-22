@@ -29,10 +29,12 @@ NzingaFlow simuleert waterchemische kwaliteit in drinkwaterdistributienetwerken 
   - [MsxReactionSystem](#msxreactionsystem)
   - [MsxSimulation & MsxNativeLib](#msxsimulation--msxnativelib)
   - [Stabiliteitsfuncties](#stabiliteitsfuncties)
+  - [Hydraulica: tijdsimulatie of momentopnamen](#hydraulica-tijdsimulatie-of-momentopnamen)
   - [Stroomrichting-deadband en externe instroom](#stroomrichting-deadband-en-externe-instroom)
   - [merge\_segments](#merge_segments)
 - [Geavanceerd gebruik](#geavanceerd-gebruik)
 - [Wandreacties](#wandreacties)
+- [Zo krijg je betrouwbare resultaten](#zo-krijg-je-betrouwbare-resultaten)
 - [Veelgestelde vragen](#veelgestelde-vragen)
 - [Woordenlijst](#woordenlijst)
 
@@ -49,9 +51,9 @@ NzingaFlow simuleert waterchemische kwaliteit in drinkwaterdistributienetwerken 
 - **Lekkagemodellering** — proportioneel volumeverlies per segment zonder contaminantinstroom (v1.1.0)
 - **MSX-reactiesysteem** — EPANET-MSX 2.0-compatibele multi-species reactielaag (v1.1.0)
 - **MSX native library bridge** — directe ctypes-koppeling met `libepanetmsx`; laadt `.msx`-bestanden ongewijzigd (v1.2.0; meegeleverde binaries sinds v1.2.2)
-- **Afsluiters in topologie** — PRV, PSV, PBV, TCV, FCV, GPV en PCV worden meegenomen in transport via `include_valves=True` (v1.2.1)
+- **Afsluiters en pompen in het transport** — PRV, PSV, PBV, TCV, FCV, GPV, PCV en pompen laten water door (elementen zonder lengte, binnen dezelfde tijdstap gepasseerd); gesloten exemplaren blokkeren. Standaard aan (`include_valves=True`, `include_pumps=True`)
 - **Tanks** — massabehoudend CSTR-model met impliciet Euler (onvoorwaardelijk stabiel); tanks nemen aankomende segmenten op en geven water als nieuwe segmenten af aan hun uitgaande leidingen. `FIFO` of `LIFO` in `[MIXING]` bewaart de tankinhoud als parcels (oudste of nieuwste water gaat eerst uit); `2COMP` valt met een waarschuwing terug op `MIXED`
-- **Extended Period Simulation (EPS)** — automatische hydraulica-updates elke `hyd_dt` seconden
+- **Extended Period Simulation (EPS)** — volgt de tijdsimulatie van EPANET zelf (`hydraulics='eps'`): tankniveaus lopen door en controls schakelen zoals in EPANET; de hydraulica wordt elke `hyd_dt` én op de eigen momenten van EPANET bijgewerkt
 - **Volledige geochemie** — optionele PhreeqPython/PHREEQC-integratie
 - **CFL-stabiliteitscontrole** — automatische waarschuwing en `recommended_dt()`
 - **Massabalansregistratie** — via `MassBalanceTracker` (opt-in)
@@ -89,6 +91,8 @@ python -c "import epynet.solver"   # moet zonder fout lopen
 ```
 
 Zonder deze stap geeft `import nzingaflow` een ImportError met deze uitleg.
+
+In CI of op een machine zonder SSH-sleutel: gebruik HTTPS met een token dat de repository mag lezen: `pip install "epynet @ git+https://<token>@github.com/<org>/epynet.git@v2.0.0"`. Zet in de `requirements.txt` of `pyproject.toml` van je eigen project dezelfde directe verwijzing (`epynet @ git+…@v2.0.0`) vóór `nzingaflow`; alleen `epynet>=2.0` is via PyPI niet op te lossen.
 
 **Stap 2 — NzingaFlow.**
 
@@ -134,7 +138,9 @@ pytest
 import numpy as np
 from nzingaflow import NzingaFlowSolver, EPSRunner
 
-solver = NzingaFlowSolver("netwerk.inp", n_species=1)
+# R1 wordt hieronder via inject_schedule gevoed; zet de automatische voeding uit
+# [SOURCES] uit, anders wordt R1 dubbel gevoed (zie Automatische reservoirbronnen).
+solver = NzingaFlowSolver("netwerk.inp", n_species=1, auto_reservoir_sources=False)
 
 # Optioneel: Numba JIT-compilatie triggeren vóór de simulatie (~1 s eenmalig)
 solver.warmup_numba()
@@ -154,12 +160,13 @@ results = runner.run(
     verbose=True,
 )
 # results.shape == (n_stappen, node_count, 1)
+df = runner.to_dataframe(results)   # pandas: rijen = tijd [h], kolommen = knopen
 ```
 
 ### Multi-species
 
 ```python
-solver = NzingaFlowSolver("netwerk.inp", n_species=2)
+solver = NzingaFlowSolver("netwerk.inp", n_species=2, auto_reservoir_sources=False)  # R1 wordt via inject_schedule gevoed, dus geen automatische reservoirvoeding
 solver.warmup_numba()   # optioneel: JIT-compilatie triggeren vóór simulatie
 runner = EPSRunner(solver, qual_dt=5.0, hyd_dt=300.0, duration=86400.0)
 
@@ -340,10 +347,14 @@ NzingaFlowSolver(
     temperature:      float | None = None,     # watertemperatuur [°C] (v1.1.0)
     leakage_fraction: float = 0.0,             # fractioneel leidingverlies (v1.1.0)
     wall_mode:        str   = 'two_film',      # 'two_film' of 'direct' (v1.1.0)
-    include_valves:   bool  = False,           # afsluiters in transporttopologie (v1.2.1)
-    skip_short_valves: bool = True,            # open korte afsluiters worden overgeslagen (include_valves=True)
+    include_valves:   bool  = True,            # afsluiters in transporttopologie (tot en met 1.3.1 was False standaard)
+    skip_short_valves: bool = True,            # open korte afsluiters/pompen binnen de stap passeren
     cache_links:      bool  = False,           # link-gegevens in het hydraulische model cachen
     reversal_deadband: float = 1e-5,           # dode zone voor stroomrichting [m³/s], zie hieronder
+    auto_reservoir_sources: bool = True,       # reservoirs voeden uit [SOURCES]/beginkwaliteit
+    include_pumps:    bool  = True,            # pompen in transporttopologie
+    hydraulics:       str   = 'eps',           # 'eps' (tijdsimulatie EPANET) of 'snapshot'
+    stagnant_flow:    float | None = None,     # [m³/s]; None = Q_STAGNANT van EPANET, 0 = uit
 )
 ```
 
@@ -362,8 +373,11 @@ NzingaFlowSolver(
 | `temperature` | `float \| None` | Watertemperatuur [°C]. Activeert Arrhenius-correctie op D_mol (`Ea≈17 kJ/mol`) en θ=1.047-correctie op k_wall (Rossman 2000). `None` = Rossman 1994-compatibel (geen correctie). *(v1.1.0)* |
 | `leakage_fraction` | `float` | Fractie van leidingdebiet dat lekt (0.0–1.0). Elk segment verliest per tijdstap proportioneel volume; concentratie blijft constant. Typisch 0.05–0.20 voor distributienetwerken. *(v1.1.0)* |
 | `wall_mode` | `str` | `'two_film'` (standaard): EPANET-compatibel serieschakeling `k_eff = k_f·k_w/(k_f+k_w)`. `'direct'`: k_wall is al k_eff — gebruik als k_wall uit directe kalibratie komt. *(v1.1.0)* |
-| `include_valves` | `bool` | Als `True` worden afsluiters (PRV, PSV, PBV, FCV, TCV, GPV, PCV) opgenomen in de transporttopologie. EPANET lost de hydraulica voor afsluiters altijd correct op; deze optie zorgt dat NzingaFlow de verblijftijd en het stoftransport over afsluiters ook berekent. Standaard `False` voor achterwaartse compatibiliteit. *(v1.2.1)* |
-| `skip_short_valves` | `bool` | Bij `include_valves=True` worden open korte afsluiters overgeslagen in de transporttopologie. *(v1.2.1)* |
+| `include_valves` | `bool` | Bij `True` (standaard) worden afsluiters (PRV, PSV, PBV, FCV, TCV, GPV, PCV) opgenomen in de transporttopologie. Met `False` stopt het transport bij elke afsluiter: water dat een afsluiter zou passeren, komt er niet door. Tot en met 1.3.1 was `False` de standaard. |
+| `skip_short_valves` | `bool` | Open afsluiters en draaiende pompen die korter zijn dan de afstand die water in één stap aflegt (`L < v·dt`) worden binnen dezelfde stap gepasseerd. Niet bij een splitsing of een mengende knoop (twee of meer instromen): het water wacht dan één stap en wordt daar gemengd. Gesloten afsluiters en pompen blokkeren. |
+| `include_pumps` | `bool` | Bij `True` (standaard) gaan pompen mee in de transporttopologie, als element zonder lengte; een gesloten pomp blokkeert. Met `False` stopt het transport bij elke pomp (tot en met 1.3.1 het enige gedrag). |
+| `hydraulics` | `str` | `'eps'` (standaard): de tijdsimulatie van EPANET. `'snapshot'`: elk tijdstip los vanaf de begincondities (tot en met 1.3.1); waarschuwt bij netwerken met tanks of controls. Zie [Hydraulica](#hydraulica-tijdsimulatie-of-momentopnamen). |
+| `stagnant_flow` | `float \| None` | Debiet [m³/s] waaronder een link stilstaat (geen transport, geen gewicht in de menging). `None` = de waarde van EPANET (≈ 3,15e-7 m³/s); `0` = uit. |
 | `cache_links` | `bool` | Link-gegevens in het hydraulische model cachen (zie `HydraulicModel`). Standaard `False`. |
 | `reversal_deadband` | `float` | Dode zone voor stroomrichting [m³/s]: leidingen met een debiet onder deze waarde behouden hun vorige richting. Standaard `1e-5`; `0` schakelt uit. Zie [Stroomrichting-deadband](#stroomrichting-deadband-en-externe-instroom). |
 | `auto_reservoir_sources` | `bool` | Bij `True` (standaard) worden reservoirs met head > 0 automatisch gevoed vanuit `[SOURCES]`. Zet op `False` als je reservoirs al met `inject()` voedt. Zie [Automatische reservoirbronnen](#automatische-reservoirbronnen) |
@@ -372,16 +386,17 @@ NzingaFlowSolver(
 
 | Methode | Retourtype | Omschrijving |
 |---|---|---|
-| `step(dt, decay_k, merge_interval=10, merge_tol=1e-6, check_cfl=False, merge_span=1.0)` | `ndarray (node_count, n_species)` | Voer één kwaliteitstijdstap uit |
-| `update_hydraulics(simtime=0)` | `None` | Herbereken hydraulica; detecteert flow reversals en herbouwt routing-caches |
+| `step(dt, decay_k, merge_interval=10, merge_tol=1e-6, check_cfl=False, merge_span=1.0, merge_growth=2.0)` | `ndarray (node_count, n_species)` | Voer één kwaliteitstijdstap uit. `merge_growth`: ook samenvoegen zodra het aantal segmenten sinds de vorige samenvoeging met deze factor is gegroeid (`None` = uit) |
+| `update_hydraulics(simtime=0)` | `None` | Hydraulische toestand op `simtime` (bij `hydraulics='eps'`: de EPANET-periode waarin het valt); detecteert flow reversals en herbouwt routing-caches. Binnen dezelfde periode verandert er niets |
+| `next_hydraulic_change()` | `float \| None` | Einde van de huidige hydraulische periode van EPANET [s] (`hydraulics='eps'`); `EPSRunner` werkt daar de hydraulica bij |
 | `set_initial_quality(node_quality, simtime=0, dt=None)` | `None` | Vul elke leiding met één segment met de concentraties van de upstream knoop (zoals EPANET-MSX `[QUALITY]`) en initialiseer tanks vanuit hun knoopconcentratie. Met `track_mass=True` wordt de beginmassa als injectie geboekt. `dt` [s] (kwaliteitstijdstap) verdeelt elke leiding in segmenten van ongeveer v·dt, zodat het beginwater op de juiste tijden aankomt; zonder `dt` blijft één segment per leiding (met waarschuwing). Aanroepen vóór `EPSRunner.run()` |
 | `warmup_numba()` | `None` | Trigger Numba JIT-compilatie vóór de simulatie (eenmalig aanroepen na init) |
 | `inject(node_uid, C_vector, volume)` | `None` | Injecteer vanuit knoop, proportioneel over uitgaande leidingen |
 | `inject_pipe(pipe_uid, C_vector, volume, x=0.0)` | `None` | Injecteer direct in leiding op positie `x` [m] |
 | `booster_inject(node_uid, C_set, flow_frac=1.0)` | `None` | Stel concentratie vast op uitgaande leidingen |
-| `check_stability(dt, decay_k, warn=True)` | `dict` | CFL + reactie-stabiliteitscheck |
+| `check_stability(dt, decay_k, warn=True)` | `dict` | CFL + reactie-stabiliteitscheck; waarschuwt alleen voor CFL bij wandreacties (zie Veelgestelde vragen) |
 | `recommended_dt(decay_k)` | `float` | Maximale stabiele tijdstap [s] |
-| `mass_balance()` | `dict \| None` | Massabalansrapport incl. tankmassa en lekkage (vereist `track_mass=True`) |
+| `mass_balance()` | `dict \| None` | Massabalansrapport incl. tankmassa, lekkage en de mengcorrectie (vereist `track_mass=True`) |
 | `geochem_report(C_vec)` | `dict` | LSI, verzadigingsindices, pH (vereist `geochem`) |
 
 **Attributen**
@@ -411,6 +426,8 @@ EPSRunner(
 )
 ```
 
+Bij `hydraulics='eps'` wordt de hydraulica ook op de eigen momenten van EPANET bijgewerkt (tank vol of leeg, schakelende control), bij de eerste kwaliteitsstap op of na dat moment. Een `hyd_dt` kleiner dan de hydraulische stap van EPANET kan geen kwaad: een update binnen dezelfde periode verandert niets.
+
 #### `EPSRunner.run()`
 
 ```python
@@ -427,8 +444,14 @@ run(
     verbose:          bool  = False,
     record_every:     int   = 1,        # bewaar elke n-de kwaliteitsstap
     merge_span:       float | None = 1.0,  # None = geen spanbeperking
+    merge_growth:     float | None = 2.0,  # samenvoegen als het aantal segmenten verdubbeld is (None = uit)
+    split_at_hydraulic_change: bool = True,  # stap splitsen bij een hydraulische verandering erbinnen
 ) -> ndarray  # shape: (n_stappen // record_every, node_count, n_species)
 ```
+
+**Segmentgroei: `merge_growth`.** Op dichte rasters met veel splitsingen kan het aantal segmenten per stap sneller groeien dan `merge_interval` bijhoudt. Met `merge_growth=2.0` voegt de solver ook samen zodra het aantal sinds de vorige samenvoeging is verdubbeld (ondergrens: 1000 segmenten). Op een raster van 70×70 (4.901 knopen, 9.661 leidingen, 4 uur bij 60 s) daalde het maximum van 1,73 miljoen naar 45.000 segmenten en de rekentijd van 53 s naar 3–4 s, met ongewijzigde resultaten op Net1/2/3 en een echt netwerk van 228 knopen.
+
+**Deelstappen: `split_at_hydraulic_change`.** Met `hydraulics='eps'` heeft EPANET eigen momenten (tank vol/leeg, controls). Valt er een strikt binnen een kwaliteitsstap, dan wordt de stap daar gesplitst: eerst tot dat moment, dan `update_hydraulics()`, dan de rest. Bij `qual_dt=300` daalde het gemiddelde verschil met EPANET op Net3 daarmee van 0,65 naar 0,50.
 
 **Geheugen: `record_every`.** Standaard bewaart `run()` de knoopconcentraties na elke kwaliteitsstap: `n_stappen × node_count × n_species × 8` byte. Bij een kleine `qual_dt` is dat het grootste deel van het geheugen (24 uur bij 10 s op een netwerk van 27.000 knopen: 1,9 GB). `record_every=int(3600 / qual_dt)` bewaart alleen uurwaarden, en `time_axis()` volgt. Op dat netwerk waren de bewaarde waarden identiek, de rekentijd gelijk, en daalde het piekgeheugen van 2081 naar 334 MB. Stappen die geen volledig interval vormen worden niet bewaard.
 
@@ -476,6 +499,14 @@ t_uur = runner.time_axis(unit="h")   # "s", "min" of "h"
 
 `results[i]` is de toestand *na* kwaliteitstijdstap `i` en hoort dus bij `t = (i + 1)·qual_dt`: de as begint bij `qual_dt`, niet bij 0. Het aantal stappen is `floor(duration / qual_dt)`, berekend met een kleine tolerantie zodat floating-point-ruis (`0.3 / 0.1 = 2.9999…`) geen stap kost.
 
+#### `EPSRunner.to_dataframe()`
+
+```python
+df = runner.to_dataframe(results, species=0, nodes=None, unit="h")
+```
+
+Een pandas DataFrame van één stof: rijen zijn `time_axis(unit)` (indexnaam `tijd [h]`), kolommen zijn knoopnamen (alle, of die in `nodes`). Geef het resultaat van de laatste `run()` mee. Vereist pandas (`pip install nzingaflow[pandas]`).
+
 ---
 
 ### HydraulicModel
@@ -484,12 +515,18 @@ Lage-niveau EPANET-koppeling via epynet. Normaliter intern aangemaakt door `Nzin
 
 ```python
 HydraulicModel(inp_path: str, include_pumps: bool = False, include_valves: bool = False,
-               cache_links: bool = False, reversal_deadband: float = 1e-5)
+               cache_links: bool = False, reversal_deadband: float = 1e-5,
+               mode: str = 'snapshot', stagnant_flow: float = 0.0)
 ```
 
 | Methode | Omschrijving |
 |---|---|
-| `solve(simtime=0)` | Los hydraulica op voor één EPS-tijdstip [s]; gememoïseerd — opnieuw oplossen voor dezelfde `simtime` is een no-op |
+| `solve(simtime=0)` | `mode='snapshot'`: stationaire toestand op `simtime` vanaf de begincondities; gememoïseerd. `mode='eps'`: zet de tijdsimulatie van EPANET door tot de periode waarin `simtime` valt (een eerder tijdstip start opnieuw bij 0). Geeft `True` als de toestand veranderde |
+| `period()` | `(begin, einde)` [s] van de huidige hydraulische periode (`mode='eps'`); `einde` is het volgende moment van EPANET, `None` aan het einde |
+| `get_tank_volumes()` | Tankvolumes [m³] op het begin van de periode, direct na het oplossen gelezen |
+| `get_closed_mask()` | Afsluiters en pompen met status CLOSED, direct na het oplossen gelezen |
+| `get_pump_mask()` / `get_valve_mask()` | Welke links pompen / afsluiters zijn |
+| `dynamic_elements()` | Waardoor een tijdstip van de vorige afhangt, bijv. `['3 tank(s)', '6 control(s)']` |
 | `close()` | Sluit de onderliggende EPANET-hydraulicasessie (`EN_closeH`). Idempotent; een volgende `solve()` heropent deze automatisch |
 | `get_topology()` | Retourneert `(pipe_start, pipe_end, pipe_length, pipe_area, node_count, pipe_ids, node_names)` — gecached; `pipe_length` in m (omgerekend vanuit ft bij US-debieteenheden) |
 | `get_topology_with_reversal()` | Topologie met pipe_start/end gecorrigeerd voor stroomrichting |
@@ -912,6 +949,23 @@ lib.close()
 
 ---
 
+### Hydraulica: tijdsimulatie of momentopnamen
+
+`NzingaFlowSolver(hydraulics='eps')` (standaard sinds deze versie) volgt de tijdsimulatie van EPANET zelf. `update_hydraulics(t)` (en dus `EPSRunner`) zet de EPANET-klok door tot de hydraulische periode waarin `t` valt. Tankniveaus lopen door en simple en rule-based controls schakelen precies zoals in EPANET. EPANET voegt extra momenten in als een tank vol of leeg raakt of een control schakelt; `EPSRunner` werkt de hydraulica ook op die momenten bij (`solver.next_hydraulic_change()`), naast elke `hyd_dt`. Een aanroep binnen dezelfde periode verandert niets, dus het tankvolume van het tankmodel wordt niet teruggezet. Een tijdstip vóór de huidige periode start de simulatie opnieuw bij 0. Een run die langer is dan de duur in het `.inp` verlengt `EN_DURATION`; `close()` zet die terug.
+
+`hydraulics='snapshot'` is het gedrag tot en met 1.3.1: elk tijdstip wordt los opgelost als stationaire toestand met de patroonstart verschoven naar `t`. Elke aanroep begint opnieuw bij de begin-tankniveaus en beginstatussen uit het `.inp`, en tijdgestuurde controls schuiven niet mee. Dat is exact voor netwerken **zonder tanks en controls**. Voor andere netwerken waarschuwt de solver, omdat de resultaten dan niet kloppen: op Net3 (3 tanks, 2 pompen, 6 controls) week een merkstof dan gemiddeld 60 mg/L af van EPANET bij bronnen van 40–100 mg/L.
+
+Gemeten tegen EPANET (kwaliteitsstap 10 s, conservatieve merkstof, NzingaFlow `qual_dt=60` s, gemiddelde absolute afwijking op de junctions, uur 6 tot het einde):
+
+| Netwerk | 1.3.1 (`include_valves=True`) | nu | EPANET-gemiddelde |
+|---|---|---|---|
+| Net1 (1 tank, 1 pomp, 2 controls) | 0,49 | 0,0002 | 0,99 |
+| Net2 (1 tank, bron op een junction) | 0,027 | 0,002 | 0,56 |
+| Net3 (3 tanks, 2 pompen, 6 controls) | 60,3 | 0,20 | 61,3 |
+| FRL-10 (32 afsluiters, geen tanks) | 0,025 | 0,002 | 0,58 |
+
+Links met `|Q|` onder `stagnant_flow` (standaard de drempel van EPANET zelf, 0,005 gpm ≈ 3,15e-7 m³/s) gelden als stilstaand: geen transport en geen gewicht in de knoopmenging, zoals in EPANET.
+
 ### Stroomrichting-deadband en externe instroom
 
 Leidingen waarvan de stroming kleiner is dan `reversal_deadband` [m³/s] behouden hun vorige stroomrichting. Zonder dit draait bijna stilstaand water bij elke hydraulische stap om, en worden de segmenten dan telkens gespiegeld. De standaard `1e-5` m³/s is de waarde die het beste overeenkwam met EPANET op `wst.inp`. Zet `reversal_deadband=0` om het vorige gedrag terug te krijgen.
@@ -990,10 +1044,11 @@ mb = solver.mass_balance()
 #   "in_tanks":      ndarray,   # massa die nu in tanks zit
 #   "bulk_decay":    ndarray,   # gecumuleerd bulkverlies
 #   "wall_decay":    ndarray,   # gecumuleerd wandverlies
-#   "outflow":       ndarray,   # massa via eindknopen verlaten
+#   "outflow":       ndarray,   # massa via eindknopen en via verbruik op andere knopen verlaten
 #   "leakage":       ndarray,   # massa verloren via lekkage (leakage_fraction)
+#   "mixing":        ndarray,   # massaverschil door debietgewogen knoopmenging (telt als invoer)
 #   "accounted":     ndarray,   # in_system + in_tanks + verval + outflow + leakage
-#   "balance_error": ndarray,   # |injected − accounted| / injected per stof
+#   "balance_error": ndarray,   # |injected + mixing − accounted| / injected per stof
 #   "ok":            bool,      # True als fout < 1%
 # }
 ```
@@ -1192,20 +1247,37 @@ solver = NzingaFlowSolver("netwerk.inp", n_species=1, k_wall=k_wall, wall_mode='
 
 > `k_wall = 0` geeft geen wandreactie, ongeacht de stroomsnelheid.
 
+## Zo krijg je betrouwbare resultaten
+
+NzingaFlow wordt vergeleken met de kwaliteitssolver van EPANET zelf (`tests/test_epanet_referentie.py`; Net1, Net2, Net3 en willekeurige netwerken met tanks, pompen en afsluiters). Met deze instellingen komen de resultaten overeen met EPANET:
+
+1. **Hydraulica:** houd de standaard `hydraulics='eps'`, `include_valves=True`, `include_pumps=True`. Met `'snapshot'` mis je tankstanden, controls en pompschakelingen binnen het uur.
+2. **Bronnen:** voed elk reservoir één keer — óf de automatische voeding uit `[SOURCES]`/beginkwaliteit (`auto_reservoir_sources=True`, standaard), óf je eigen `inject()`/`inject_schedule` met `auto_reservoir_sources=False`, niet allebei. Zet de begintoestand met `set_initial_quality()`, of uit de INP.
+3. **Kwaliteitstijdstap:** een `qual_dt` van 30–60 s is nauwkeurig voor gangbare distributienetten; 300 s werkt nog (op Net3 loopt het gemiddelde verschil op van 0,1 naar 0,5, bij concentraties van 40–100), maar scherpe fronten vervlakken. Gebruik bij wandreacties `recommended_dt()`.
+4. **Deelstappen:** houd `EPSRunner.run(split_at_hydraulic_change=True)` (standaard): een kwaliteitsstap waarin de hydraulica verandert (tank vol/leeg, control) wordt op dat moment gesplitst.
+5. **Lange runs op grote netten:** houd `merge_growth=2.0` (standaard). Segmenten worden samengevoegd zodra hun aantal sinds de vorige samenvoeging is verdubbeld; zo blijven geheugen en rekentijd begrensd op dichte rasters.
+6. **Controleer de massabalans:** maak de solver met `track_mass=True` en kijk naar `solver.mass_balance()`: `balance_error` hoort op afrondingsniveau te liggen en `|mixing| / injected` klein (tot ongeveer 0,1 % in de geteste netwerken).
+7. **Vergelijk waar het ertoe doet:** vergelijk de eerste uren voor een of twee knopen met EPANET (`EN_QUALSTEP` klein, bijv. 10 s). Verschillen komen dan van begintoestand, bronnen of `qual_dt`, niet van het transportschema.
+
+Stilstaande leidingen: onder `stagnant_flow` (standaard EPANET's `Q_STAGNANT` ≈ 3,2e-7 m³/s) telt een leiding als stilstaand; het water blijft staan en reageert alleen.
+
 ---
 
 ## Veelgestelde vragen
 
-**Q: De simulatie geeft een CFL-waarschuwing. Wat moet ik doen?**
+**Q: De simulatie geeft een tijdstapwaarschuwing. Wat moet ik doen?**
 
-Gebruik `solver.recommended_dt()` om de optimale tijdstap te berekenen en geef die door als `qual_dt` aan `EPSRunner`.
+Een `qual_dt` groter dan `L/v` van de kortste leiding (CFL) is voor deze solver *geen* instabiliteit: een segment doorloopt korte leidingen binnen één stap (cascade, met de resterende reistijd). De solver waarschuwt daarom alleen voor CFL als er wandreacties zijn, omdat het wandverval van een stap wordt toegerekend aan de leiding waar het segment aan het begin van die stap is. Een stap die te groot is voor de reactiesnelheid geeft altijd een waarschuwing. In beide gevallen geeft `solver.recommended_dt()` een veilige stap. Voor nauwkeurigheid: zie [Zo krijg je betrouwbare resultaten](#zo-krijg-je-betrouwbare-resultaten).
+
+Zie je *"Een segment doorliep in één tijdstap meer dan 256 leidingen"*, dan is `qual_dt` veel te groot voor het netwerk: kies een kleinere stap.
 
 **Q: De massafout is groter dan 1%. Wat zijn mogelijke oorzaken?**
 
-- De tijdstap is te groot (CFL-schending)
+- De tijdstap is te groot voor de reactiesnelheid (zie de tijdstapwaarschuwing)
 - Geochemie is actief: niet-lineaire reacties worden niet bijgehouden in de lineaire massabalans
 - Je roept `MassBalanceTracker.record_step()` zelf aan zonder `decay_loss=` — verval is dan slechts een schatting op basis van de massa van de vorige stap (de solver zelf meet het exact)
 - `balance_error` is relatief ten opzichte van de ingespoten massa, inclusief de beginmassa uit `set_initial_quality()`; een run zonder enige injectie rapporteert 0
+- De knoopmenging weegt de instromende leidingen naar debiet (zoals EPANET), niet naar het volume van de segmenten die toevallig in die stap aankomen. Het massaverschil dat dit geeft wordt apart geboekt als `mass_balance()["mixing"]` en telt mee als invoer, zodat `balance_error` sluit tot op afrondingsruis (~1e-14). In de geteste netwerken bleef `|mixing| / injected` over 24–72 uur op of onder ongeveer 0,1 %. Wegen naar het aankomende volume behoudt massa per definitie, maar is getest en wijkt veel meer af van EPANET (Net3: gemiddeld 13 in plaats van 0,1 absoluut verschil), en wordt daarom niet aangeboden
 
 **Q: Hoe haal ik de beste prestaties?**
 
@@ -1240,14 +1312,14 @@ Geef `leakage_fraction` mee aan `NzingaFlowSolver`. Een waarde van `0.12` beteke
 
 **Q: Worden pompen gesimuleerd?**
 
-Standaard worden pompen overgeslagen (`include_pumps=False`). U kunt pompen includeren via `HydraulicModel("net.inp", include_pumps=True)`, maar dit heeft doorgaans alleen zin als de verblijftijd in de pomp relevant is.
+Ja, sinds deze versie (`include_pumps=True`, standaard). Een draaiende pomp laat water binnen dezelfde tijdstap door (hij heeft geen lengte); een gesloten pomp blokkeert. Tot en met 1.3.1 vielen pompen buiten de transporttopologie, zodat er geen water langs een pomp kwam: op Net1 en Net3, waar alle aanvoer via pompen loopt, bleef het net op zijn beginkwaliteit.
 
 **Q: Worden afsluiters (kleppen) meegenomen in de transportberekening?**
 
-Standaard niet (`include_valves=False`). EPANET lost de hydraulica voor afsluiters altijd correct op, maar NzingaFlow sloot ze traditioneel uit de Lagrangian topologie. Met `include_valves=True` worden alle EPANET-afsluitertypes (PRV, PSV, PBV, FCV, TCV, GPV, PCV) behandeld als korte leidingelementen, zodat verblijftijd en stoftransport ook over afsluiters worden berekend. Dit is met name relevant als een afsluiter de enige verbinding vormt tussen twee netwerksegmenten.
+Ja, standaard sinds deze versie (`include_valves=True`). Alle EPANET-afsluitertypes (PRV, PSV, PBV, FCV, TCV, GPV, PCV) zijn elementen zonder lengte die water binnen dezelfde tijdstap passeert; gesloten afsluiters blokkeren. Tot en met 1.3.1 was `False` de standaard, waarmee al het transport bij een afsluiter stopt; geef `include_valves=False` alleen mee om oude resultaten te reproduceren.
 
 ```python
-solver = NzingaFlowSolver("netwerk.inp", include_valves=True)
+solver = NzingaFlowSolver("netwerk.inp")   # afsluiters en pompen doen mee
 ```
 
 **Q: Hoe interpreteer ik de Langelier Saturation Index (LSI)?**
@@ -1287,6 +1359,10 @@ solver = NzingaFlowSolver("netwerk.inp", include_valves=True)
 ## Versiehistorie
 
 ### Unreleased
+
+**Verbeteringen na Review 2.** Splitsingen zijn gevectoriseerd en segmenten worden ook samengevoegd als hun aantal verdubbelt (`merge_growth`), wat dichte rasters meer dan tien keer sneller maakt; een kwaliteitsstap wordt gesplitst bij een hydraulische verandering erbinnen; de massabalans boekt de mengcorrectie en sluit exact; de CFL-waarschuwing verschijnt alleen bij wandreacties; `EPSRunner.to_dataframe()`; referentietests tegen EPANET. Zie CHANGELOG_NL.md.
+
+**Review 2 — pompen en afsluiters in het transport, de tijdsimulatie van EPANET, verbruik op knopen.** Pompen laten water door (`include_pumps=True`), afsluiters doen standaard mee (`include_valves=True`), de hydraulica volgt de tijdsimulatie van EPANET (`hydraulics='eps'`), verbruik verlaat het net op elke knoop, segmenten schieten niet meer ongemengd door mengknopen en slaan de menging achter een afsluiter niet meer over, en knopen achter overgeslagen afsluiterketens en reservoirs met een bron rapporteren de juiste concentratie. Zie CHANGELOG_NL.md voor de details en de vergelijking met EPANET.
 
 **Bugfixbatch 2 — overshoot bij leidingovergang, tankinstroom, CFL, massabalans, EPS-stappen**
 

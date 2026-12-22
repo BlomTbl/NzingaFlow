@@ -323,7 +323,7 @@ def _alk_exact(pp, sol_nums, sols) -> np.ndarray:
     try:
         return _alk_batch(pp, sol_nums)
     except Exception:
-        return np.fromiter((_sol_value(s, "Alk") for s in sols), dtype=float, count=len(sols))
+        return np.fromiter((_sol_value(s, "Alk") for s in sols), dtype=np.float64, count=len(sols))
 
 
 def _sol_value(sol, pname: str) -> float:
@@ -826,7 +826,7 @@ class GeochemSolver:
         for s_idx in self.smap.active_indices:
             pname = self.smap.phreeqc_names[s_idx]
             if iph[s_idx]:
-                vals = np.fromiter((s.pH for s in result_sols), dtype=float, count=batch_size)
+                vals = np.fromiter((s.pH for s in result_sols), dtype=np.float64, count=batch_size)
             else:
                 if pname == "Alk":
                     vals = _alk_exact(self._pp, result_nums, result_sols)
@@ -1504,7 +1504,7 @@ class PhreeqSolutionMode:
         sols = [pp.get_solution(int(num)) for num in ids]
 
         if units == "pH":
-            return np.fromiter((s.pH for s in sols), dtype=float, count=n)
+            return np.fromiter((s.pH for s in sols), dtype=np.float64, count=n)
 
         # Bepaal conversiefactor mmol/L → gewenste eenheid
         # total_element() geeft altijd mmol/L terug
@@ -1544,9 +1544,9 @@ class PhreeqSolutionMode:
         ids = self.sol_ids[:n]
         sols = [pp.get_solution(int(num)) for num in ids]
         return {
-            "pH": np.fromiter((s.pH for s in sols), dtype=float, count=n),
-            "sc": np.fromiter((s.sc for s in sols), dtype=float, count=n),
-            "temperature": np.fromiter((s.temperature for s in sols), dtype=float, count=n),
+            "pH": np.fromiter((s.pH for s in sols), dtype=np.float64, count=n),
+            "sc": np.fromiter((s.sc for s in sols), dtype=np.float64, count=n),
+            "temperature": np.fromiter((s.temperature for s in sols), dtype=np.float64, count=n),
         }
 
     # ── Geheugenbeheer ────────────────────────────────────────────────────────

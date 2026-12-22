@@ -88,6 +88,13 @@ except ImportError as _exc:  # pragma: no cover - afhankelijk van omgeving
 from . import units as u
 
 
+def _is_tank(node) -> bool:
+    """True als het EPANET-knooppunt een tank is."""
+    t = getattr(node, "type", None)
+    name = getattr(t, "name", str(t))
+    return str(name).upper().endswith("TANK")
+
+
 def _is_junction(node) -> bool:
     """True als het EPANET-knooppunt een junction is (geen tank of reservoir)."""
     t = getattr(node, "type", None)
@@ -137,6 +144,15 @@ class HydraulicState:
     # (node_count,) float64 m³/s, positief = onttrekking, negatief = externe
     # instroom (EPANET negatieve vraag). None als niet beschikbaar.
     node_demand: np.ndarray | None = None
+    # (n_tanks,) float64 m³ in de volgorde van net.tanks: tankvolume op het
+    # begin van de hydraulische periode (direct na EN_runH gelezen).
+    tank_volume: np.ndarray | None = None
+    # (n_links,) bool: afsluiter of pomp met EPANET-status CLOSED (0)
+    closed: np.ndarray | None = None
+    # Hydraulische periode [s] waarvoor deze toestand geldt: [period_start,
+    # period_end). Bij mode='snapshot' is period_end None (geen periode).
+    period_start: int = 0
+    period_end: int | None = None
 
     def as_tuple(self) -> tuple:
         return (self.flow, self.velocity, self.reversed)
@@ -263,6 +279,36 @@ class _NoSaveHydraulicSolver(HydraulicSolver):
 
         self.network.EN_settimeparam(u.EN_TimeParameter.EN_PATTERNSTART, previous)
 
+    # ── Tijdsimulatie (mode='eps') ───────────────────────────────────────────
+
+    def eps_restart(self) -> None:
+        """Begin een tijdsimulatie op t = 0: begin-tankniveaus en -statussen
+        uit het .inp, debieten koud geïnitialiseerd (EN_INITFLOW, niets naar
+        .hyd). Daarna eps_run() voor de eerste periode."""
+        self.open_once()
+        self.network.EN_initH(u.EN_InitHydOption.EN_INITFLOW)
+
+    def eps_run(self) -> int:
+        """EN_runH: los de hydraulica op op de huidige klok; geeft de tijd [s]."""
+        return _seconds(self.network.EN_runH())
+
+    def eps_next(self) -> int:
+        """EN_nextH: zet de klok (en de tankniveaus) door naar het volgende
+        hydraulische moment; geeft de lengte van de afgesloten periode [s],
+        0 aan het einde van de simulatieduur."""
+        return _seconds(self.network.EN_nextH())
+
+
+def _seconds(value) -> int:
+    """epynet geeft tijden als int of als datetime.timedelta; altijd int [s]."""
+    total = getattr(value, "total_seconds", None)
+    return int(round(total())) if total is not None else int(value)
+
+
+# EPANET beschouwt een link met |Q| < 0,005 gpm als stilstaand voor de
+# waterkwaliteit (Q_STAGNANT in quality.c): daar beweegt geen water.
+EPANET_Q_STAGNANT_M3S: float = 0.005 * u.FLOW_TO_M3S["GPM"]  # ≈ 3,15e-7 m³/s
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Façade
@@ -297,7 +343,23 @@ class HydraulicModel:
         'leidingen' opgenomen in de topologie.  EPANET lost de hydraulica voor
         afsluiters altijd correct op; deze optie zorgt dat NzingaFlow de
         bijbehorende verblijftijd en stoftransport ook meeneemt.
-        Standaard False voor achterwaartse compatibiliteit.
+        Standaard False voor achterwaartse compatibiliteit (NzingaFlowSolver
+        zet hem standaard aan: zonder afsluiters stopt het transport daar).
+    mode : {'snapshot', 'eps'}, default 'snapshot'
+        'snapshot': solve(simtime) lost elk tijdstip los op, als stationaire
+        toestand met de patroonstart verschoven naar simtime. Elke aanroep
+        begint bij de begin-tankniveaus en -statussen uit het .inp, en
+        tijdgestuurde controls schuiven niet mee. Exact voor netwerken zonder
+        tanks en controls.
+        'eps': de tijdsimulatie van EPANET (EN_runH/EN_nextH). solve(simtime)
+        zet de EPANET-klok door tot de hydraulische periode waarin simtime
+        valt; tankniveaus lopen door en controls schakelen zoals in EPANET.
+        Een eerder tijdstip start de simulatie opnieuw vanaf 0. Voorbij de
+        duur in het .inp wordt EN_DURATION verlengd.
+    stagnant_flow : float, default 0.0
+        Links met |Q| [m³/s] hieronder krijgen debiet en snelheid 0 (stilstaand).
+        NzingaFlowSolver gebruikt standaard de EPANET-waarde
+        ``EPANET_Q_STAGNANT_M3S`` (0,005 gpm ≈ 3,15e-7 m³/s).
 
     Sessiebeheer
     ──────────────────────
@@ -318,7 +380,18 @@ class HydraulicModel:
         include_valves: bool = False,
         cache_links: bool = False,
         reversal_deadband: float = 1e-5,
+        mode: str = "snapshot",
+        stagnant_flow: float = 0.0,
     ):
+        if mode not in ("snapshot", "eps"):
+            raise ValueError(f"mode moet 'snapshot' of 'eps' zijn, niet {mode!r}")
+        self._mode = mode
+        self._stagnant_flow = float(stagnant_flow)
+        # mode='eps': start van de huidige periode, einde (None = einde duur),
+        # en de oorspronkelijke EN_DURATION (hersteld bij close()).
+        self._eps_t: int | None = None
+        self._eps_next: int | None = None
+        self._eps_duration0: int | None = None
         self.net = Network(inp_path)
         # Dode zone voor stroomrichting [m³/s]: een leiding met |Q| onder deze
         # waarde behoudt zijn vorige richting. Voorkomt dat bijna-stilstaand water
@@ -336,6 +409,8 @@ class HydraulicModel:
         self._topology: Topology | None = None
         self._state: HydraulicState | None = None
         self._units: str | None = None  # gecached na eerste _get_flow_units()
+        self._pump_mask: np.ndarray | None = None  # gecached na eerste get_pump_mask()
+        self._valve_mask: np.ndarray | None = None  # gecached na eerste get_valve_mask()
 
     def __enter__(self) -> HydraulicModel:
         return self
@@ -347,35 +422,125 @@ class HydraulicModel:
     # Hydraulische berekening
     # ═══════════════════════════════════════════════════════════════════════
 
-    def solve(self, simtime: int = 0) -> None:
+    @property
+    def mode(self) -> str:
+        """'snapshot' of 'eps' (zie de klassedocstring)."""
+        return self._mode
+
+    def solve(self, simtime: int = 0) -> bool:
         """
-        Los hydraulica op voor één tijdstip [s] (steady-state of EPS-stap).
+        Los hydraulica op voor één tijdstip [s].
 
         Parameters
         ──────────────────────
         simtime : int
             Simulatietijd in seconden (0 = beginconditie).
 
+        Returns
+        ──────────────────────
+        True als de hydraulische toestand veranderd is, False als er niets
+        opnieuw is gerekend (zelfde simtime, of bij mode='eps' dezelfde
+        hydraulische periode).
+
         Opmerking
         ──────────────────────
-        Memoisatie: als het netwerk al opgelost is voor exact deze
-        `simtime`, wordt er niet opnieuw gerekend.
+        mode='snapshot': stationaire oplossing met de patroonstart op simtime,
+        vanaf de begincondities (zie de klassedocstring). Memoisatie: als het
+        netwerk al opgelost is voor exact deze `simtime`, wordt er niet
+        opnieuw gerekend.
+
+        mode='eps': de toestand van de EPANET-tijdsimulatie in de periode
+        waarin simtime valt (zie period()).
 
         De EN_openH()-sessie blijft open tussen solve()-aanroepen (zie
         `_NoSaveHydraulicSolver`) — roep `close()` aan als je klaar bent.
         """
+        simtime = int(simtime)
+        if self._mode == "eps":
+            return self._solve_eps(simtime)
         if self._solved_for_simtime == simtime:
-            return
+            return False
 
         self._solver.solve_step(pattern_start_time=simtime)
         self._solved_for_simtime = simtime
         if not self._cache_links:
             self._pipe_list = None  # invalideer link-cache na nieuwe oplossing
         self._state = self._read_hydraulic_state(simtime)
+        return True
+
+    def _solve_eps(self, simtime: int) -> bool:
+        """mode='eps': zet de EPANET-klok door tot de periode met simtime."""
+        if simtime < 0:
+            raise ValueError(f"simtime moet >= 0 zijn, kreeg {simtime}")
+        s = self._solver
+        changed = False
+        if self._eps_t is None or simtime < self._eps_t:
+            self._restore_duration()
+            s.eps_restart()
+            self._eps_duration0 = int(self.net.EN_gettimeparam(u.EN_TimeParameter.EN_DURATION))
+            self._eps_step()
+            changed = True
+        while self._eps_next is not None and simtime >= self._eps_next:
+            self._eps_step()
+            changed = True
+        if changed:
+            self._solved_for_simtime = simtime
+        return changed
+
+    def _eps_step(self) -> None:
+        """Eén EPANET-periode: EN_runH, toestand lezen, EN_nextH."""
+        s = self._solver
+        t = s.eps_run()
+        if not self._cache_links:
+            self._pipe_list = None
+        # Lees alles (debiet, statussen, tankvolumes) vóór EN_nextH: daarna
+        # staan de tanks en controls al op het volgende moment.
+        state = self._read_hydraulic_state(t)
+        # Verleng de duur zodat de simulatie niet stopt: de solver bepaalt zelf
+        # hoe ver er gerekend wordt (EPSRunner.duration, update_hydraulics).
+        net = self.net
+        dur = int(net.EN_gettimeparam(u.EN_TimeParameter.EN_DURATION))
+        hstep = max(int(net.EN_gettimeparam(u.EN_TimeParameter.EN_HYDSTEP)), 1)
+        if t + hstep >= dur:
+            net.EN_settimeparam(u.EN_TimeParameter.EN_DURATION, max(2 * dur, t + 86_400))
+        tstep = s.eps_next()
+        self._eps_t = t
+        self._eps_next = t + tstep if tstep > 0 else None
+        self._state = HydraulicState(
+            flow=state.flow,
+            velocity=state.velocity,
+            reversed=state.reversed,
+            simtime=t,
+            node_demand=state.node_demand,
+            tank_volume=state.tank_volume,
+            closed=state.closed,
+            period_start=t,
+            period_end=self._eps_next,
+        )
+
+    def period(self) -> tuple[int, int | None]:
+        """
+        mode='eps': (begin, einde) [s] van de hydraulische periode van de laatste
+        solve(); het einde is het volgende moment waarop EPANET de hydraulica
+        opnieuw oplost (patroon- of hydraulische stap, of een tank die vol/leeg
+        raakt, of een control die schakelt). mode='snapshot': (simtime, None).
+        """
+        if self._state is None:
+            raise RuntimeError("period() aangeroepen vóór solve().")
+        return self._state.period_start, self._state.period_end
+
+    def _restore_duration(self) -> None:
+        if self._eps_duration0 is not None:
+            self.net.EN_settimeparam(u.EN_TimeParameter.EN_DURATION, self._eps_duration0)
+            self._eps_duration0 = None
 
     def close(self) -> None:
         """Sluit de hydraulische solver-sessie (EN_closeH). Idempotent."""
         self._solver.close()
+        self._restore_duration()
+        self._eps_t = None
+        self._eps_next = None
+        self._solved_for_simtime = None
 
     # ═══════════════════════════════════════════════════════════════════════
     # Topologie
@@ -570,6 +735,13 @@ class HydraulicModel:
         flow_si = u.flow_to_m3s(flow_raw, units)
         vel_si = u.velocity_to_ms(vel_raw, units)
 
+        # Pompen hebben in EPANET geen lengte en geen snelheid (0). Een
+        # draaiende pomp moet water doorlaten: snelheid 1 m/s (bij lengte 0 is
+        # de waarde zelf niet van belang, alleen dat hij > 0 is).
+        pump_mask = self.get_pump_mask()
+        if pump_mask.any():
+            vel_si = np.where(pump_mask & (flow_si != 0.0), 1.0, vel_si)
+
         reversed_mask = flow_si < 0.0
         if self._reversal_deadband > 0.0:
             # Richting alleen wijzigen bij een debiet boven de dode zone.
@@ -590,12 +762,42 @@ class HydraulicModel:
         )
         node_demand = u.flow_to_m3s(dem_raw, units)
 
+        flow_abs = np.abs(flow_si)
+        vel_abs = np.abs(vel_si)
+        if self._stagnant_flow > 0.0:
+            # Stilstaand (zoals EPANET's Q_STAGNANT): geen transport, geen gewicht
+            # in de knoopmenging. De richting blijft wat hij was (reversed_mask).
+            stag = flow_abs < self._stagnant_flow
+            if stag.any():
+                flow_abs = np.where(stag, 0.0, flow_abs)
+                vel_abs = np.where(stag, 0.0, vel_abs)
+
+        tank_vol = None
+        tanks = [nd for nd in nodes if _is_tank(nd)]
+        if tanks:
+            vols = []
+            for nd in tanks:
+                try:
+                    vols.append(float(u.volume_to_m3(float(nd.tank_volume), units)))
+                except Exception as exc:
+                    # Geen stille standaardwaarde: een verkeerd tankvolume geeft een
+                    # verkeerde menging zonder dat de gebruiker het ziet.
+                    raise RuntimeError(
+                        f"Tankvolume van tank '{getattr(nd, 'uid', '?')}' kon niet "
+                        f"worden uitgelezen of omgerekend ({type(exc).__name__}: {exc})."
+                    ) from exc
+            tank_vol = np.array(vols, dtype=np.float64)
+
         return HydraulicState(
-            flow=np.abs(flow_si),
-            velocity=np.abs(vel_si),
+            flow=flow_abs,
+            velocity=vel_abs,
             reversed=reversed_mask,
             simtime=simtime,
             node_demand=node_demand,
+            tank_volume=tank_vol,
+            closed=self._read_closed_mask(),
+            period_start=simtime,
+            period_end=None,
         )
 
     # ═══════════════════════════════════════════════════════════════════════
@@ -634,33 +836,91 @@ class HydraulicModel:
         Volgorde identiek aan get_topology(): pipes, [pumps], [valves].
         Zonder include_valves is de mask overal False.
         """
-        links = self._get_links()
-        mask = np.zeros(len(links), dtype=bool)
-        if self._include_valves:
-            n_valves = len(list(self.net.valves))
-            if n_valves:
-                mask[len(links) - n_valves :] = True
-        return mask
+        if self._valve_mask is None:
+            links = self._get_links()
+            mask = np.zeros(len(links), dtype=bool)
+            if self._include_valves:
+                n_valves = len(list(self.net.valves))
+                if n_valves:
+                    mask[len(links) - n_valves :] = True
+            self._valve_mask = mask  # topologie verandert niet: één keer opbouwen
+        return self._valve_mask
+
+    def get_pump_mask(self) -> np.ndarray:
+        """
+        (n_links,) bool — True voor links die een pomp zijn.
+
+        Volgorde identiek aan get_topology(): pipes, [pumps], [valves].
+        Zonder include_pumps is de mask overal False.
+        """
+        if self._pump_mask is None:
+            links = self._get_links()
+            mask = np.zeros(len(links), dtype=bool)
+            if self._include_pumps:
+                n_pipes = len(list(self.net.pipes))
+                n_pumps = len(list(self.net.pumps))
+                mask[n_pipes : n_pipes + n_pumps] = True
+            self._pump_mask = mask  # topologie verandert niet: één keer opbouwen
+        return self._pump_mask
+
+    def get_tank_volumes(self) -> np.ndarray:
+        """
+        Tankvolumes [m³] in de volgorde van net.tanks, op het begin van de
+        hydraulische periode van de laatste solve(). Bij mode='eps' is dat het
+        volume dat EPANET's tijdsimulatie op dat moment heeft; bij
+        mode='snapshot' het beginvolume uit het .inp.
+        """
+        if self._state is None:
+            raise RuntimeError("get_tank_volumes() aangeroepen vóór solve().")
+        if self._state.tank_volume is None:
+            return np.array([], dtype=np.float64)
+        return self._state.tank_volume
+
+    def dynamic_elements(self) -> list[str]:
+        """
+        Wat in dit netwerk een tijdstap van de vorige laat afhangen: tanks (hun
+        niveau loopt door) en simple of rule-based controls (schakelen op tijd
+        of tankniveau). Bijv. ``['3 tank(s)', '6 control(s)']``; leeg als elk
+        tijdstip los kan worden opgelost (mode='snapshot' is dan exact).
+        """
+        out: list[str] = []
+        n_tanks = len(list(self.net.tanks))
+        if n_tanks:
+            out.append(f"{n_tanks} tank(s)")
+        for kind, label in (
+            (u.EN_CountType.EN_CONTROLCOUNT, "control(s)"),
+            (u.EN_CountType.EN_RULECOUNT, "rule(s)"),
+        ):
+            n = int(self.net.EN_getcount(kind))
+            if n:
+                out.append(f"{n} {label}")
+        return out
 
     def get_closed_mask(self) -> np.ndarray:
         """
-        (n_links,) bool — True voor afsluiters die in de huidige hydraulische
-        toestand gesloten zijn (EPANET-status CLOSED, 0).  Gesloten
-        afsluiters worden door de solver nooit overgeslagen: ze blokkeren.
-        Alleen afsluiters worden uitgelezen; overige links zijn False.
-        Is de status van een afsluiter niet uit te lezen, dan volgt een
-        RuntimeError (geen stille aanname dat de afsluiter open is).
+        (n_links,) bool — True voor afsluiters en pompen die in de huidige
+        hydraulische toestand gesloten zijn (EPANET-status CLOSED, 0).
+        Gesloten links worden door de solver nooit overgeslagen: ze blokkeren.
+        Overige links zijn False. Na solve() komt de status uit de toestand
+        die direct na het oplossen is gelezen (bij mode='eps' staat EPANET
+        daarna al op de volgende periode).
         """
+        if self._state is not None and self._state.closed is not None:
+            return self._state.closed
+        return self._read_closed_mask()
+
+    def _read_closed_mask(self) -> np.ndarray:
+        """Lees de status van afsluiters en pompen live uit (zie get_closed_mask)."""
         links = self._get_links()
         out = np.zeros(len(links), dtype=bool)
-        for i in np.where(self.get_valve_mask())[0]:
+        for i in np.where(self.get_valve_mask() | self.get_pump_mask())[0]:
             try:
                 out[i] = float(links[i].status) == 0.0
             except Exception as exc:
                 # Onbekende status mag niet als 'open' worden behandeld: dan
                 # zou transport door een mogelijk gesloten afsluiter lopen.
                 raise RuntimeError(
-                    f"Status van afsluiter '{getattr(links[i], 'uid', i)}' kon "
+                    f"Status van afsluiter of pomp '{getattr(links[i], 'uid', i)}' kon "
                     f"niet worden uitgelezen ({type(exc).__name__}: {exc})."
                 ) from exc
         return out

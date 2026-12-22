@@ -12,7 +12,8 @@ class EPSRunner:
 
     Kenmerken
     ---------
-    - Hydraulische updates elke hyd_dt seconden
+    - Hydraulische updates elke hyd_dt seconden, en bij hydraulics='eps' ook op
+      de eigen momenten van EPANET's tijdsimulatie (tank vol/leeg, control)
     - Automatische CFL-check voor de eerste tijdstap
     - inject_schedule voor tijdvariabele injectie (per knoop, per interval)
     - inject_fn callback voor dynamische injectie
@@ -57,6 +58,8 @@ class EPSRunner:
         verbose: bool = False,
         record_every: int = 1,
         merge_span: float | None = 1.0,
+        merge_growth: float | None = 2.0,
+        split_at_hydraulic_change: bool = True,
     ) -> np.ndarray:
         """
         LET OP — beginwater: zonder aanroep van ``solver.set_initial_quality()``
@@ -93,6 +96,15 @@ class EPSRunner:
                            veelvouden van v·dt (standaard 1,0). ``None`` = geen
                            beperking: veel minder segmenten, maar een grotere
                            aankomsttijdfout (zie README).
+        merge_growth     : ook samenvoegen zodra het aantal segmenten sinds de laatste
+                           merge met deze factor is gegroeid (standaard 2,0; None = uit),
+                           zie NzingaFlowSolver.step().
+        split_at_hydraulic_change : (hydraulics='eps') valt een EPANET-moment (tank vol
+                           of leeg, schakelende control) midden in een kwaliteitsstap,
+                           dan wordt die stap daar gesplitst: eerst tot het moment met
+                           de oude hydraulica, dan de rest met de nieuwe. Zonder dit
+                           gaan de nieuwe debieten pas in bij de volgende stap (tot
+                           qual_dt te laat). Standaard True.
         record_every     : bewaar alleen de toestand na elke n-de kwaliteitsstap
                            (standaard 1 = elke stap). De resultaatmatrix kost
                            stappen × knopen × n_species × 8 byte; bij een kleine
@@ -125,11 +137,16 @@ class EPSRunner:
         next_hyd = 0.0
         verbose_every = max(1, n_steps // 10)
 
+        next_change = getattr(self.solver, "next_hydraulic_change", None)
         for step in range(n_steps):
-            # Hydraulica bijwerken
-            if t >= next_hyd:
+            # Hydraulica bijwerken: elke hyd_dt, en (hydraulics='eps') ook zodra de
+            # EPANET-periode afloopt (EPANET voegt momenten in als een tank vol of
+            # leeg raakt of een control schakelt).
+            nc = next_change() if next_change is not None else None
+            if t >= next_hyd or (nc is not None and t >= nc):
                 self.solver.update_hydraulics(simtime=int(t))
-                next_hyd += self.hyd_dt
+                while next_hyd <= t:
+                    next_hyd += self.hyd_dt
 
             # Injectie
             if inject_fn is not None:
@@ -145,16 +162,25 @@ class EPSRunner:
             if mass_schedule:
                 self._apply_mass_schedule(t, mass_schedule)
 
-            # Kwaliteitstijdstap
-            node_C = self.solver.step(
-                dt=self.qual_dt,
+            # Kwaliteitstijdstap (zo nodig gesplitst op een EPANET-moment)
+            step_kw = dict(
                 decay_k=decay_k,
                 merge_interval=merge_interval,
                 merge_tol=merge_tol,
                 merge_rel_tol=merge_rel_tol,
                 merge_span=merge_span,
-                check_cfl=(check_cfl and step == 0),
+                merge_growth=merge_growth,
             )
+            t_end = t + self.qual_dt
+            nc = next_change() if (split_at_hydraulic_change and next_change is not None) else None
+            if nc is not None and t + 1e-6 < nc < t_end - 1e-6:
+                self.solver.step(dt=nc - t, check_cfl=(check_cfl and step == 0), **step_kw)
+                self.solver.update_hydraulics(simtime=int(round(nc)))
+                node_C = self.solver.step(dt=t_end - nc, check_cfl=False, **step_kw)
+            else:
+                node_C = self.solver.step(
+                    dt=self.qual_dt, check_cfl=(check_cfl and step == 0), **step_kw
+                )
             if (step + 1) % record_every == 0:
                 results[(step + 1) // record_every - 1] = node_C
             t += self.qual_dt
@@ -209,7 +235,7 @@ class EPSRunner:
                     continue
                 node_idx = self.solver.node_index.get(node_uid)
                 if node_idx is None:
-                    raise KeyError(f"Onbekende knoopnaam: '{node_uid}'")
+                    raise self.solver._unknown_node(node_uid, "inject_schedule: ")
                 out = self.solver._node_outpipes.get(node_idx, [])
                 if not out:
                     continue
@@ -249,7 +275,7 @@ class EPSRunner:
 
                 node_idx = self.solver.node_index.get(node_uid)
                 if node_idx is None:
-                    raise KeyError(f"mass_schedule: onbekende knoopnaam {node_uid!r}")
+                    raise self.solver._unknown_node(node_uid, "mass_schedule: ")
                 out = self.solver._node_outpipes.get(node_idx, [])
                 if not out:
                     continue
@@ -288,6 +314,68 @@ class EPSRunner:
         n = self._record_every
         t = (np.arange(self._n_steps() // n) + 1) * (self.qual_dt * n)
         return t / {"s": 1, "min": 60, "h": 3600}.get(unit, 1)
+
+    def to_dataframe(
+        self,
+        results: np.ndarray,
+        species: int | str = 0,
+        nodes: list[str] | None = None,
+        unit: str = "h",
+    ):
+        """
+        Zet het resultaat van run() om naar een pandas DataFrame.
+
+        Rijen = tijd (as uit time_axis(unit), index-naam 'tijd [unit]'),
+        kolommen = knoopnamen. ``species`` is een index of, als de solver
+        soortnamen heeft (MSX), een naam. ``nodes`` beperkt de kolommen.
+
+        Vereist pandas: ``pip install nzingaflow[pandas]``.
+        """
+        try:
+            import pandas as pd
+        except ImportError as exc:  # pragma: no cover - afhankelijk van installatie
+            raise ImportError(
+                "to_dataframe() vereist pandas. Installeer met: pip install nzingaflow[pandas]"
+            ) from exc
+
+        results = np.asarray(results)
+        if results.ndim != 3:
+            raise ValueError(
+                f"results moet de 3-D array van run() zijn (tijd, knoop, stof), "
+                f"niet vorm {results.shape}"
+            )
+        t = self.time_axis(unit)
+        if results.shape[0] != t.size:
+            raise ValueError(
+                f"results heeft {results.shape[0]} tijdstappen, de tijdas van de laatste "
+                f"run() {t.size}; geef het resultaat van de laatste run() mee"
+            )
+        if isinstance(species, str):
+            names = list(getattr(self.solver, "species_names", None) or [])
+            if not names:
+                raise KeyError(
+                    f"stof {species!r}: deze solver heeft geen soortnamen; geef een index"
+                )
+            if species not in names:
+                raise KeyError(f"onbekende stof {species!r}; beschikbaar: {names}")
+            species = names.index(species)
+        if not 0 <= int(species) < results.shape[2]:
+            raise IndexError(f"species={species} buiten bereik 0..{results.shape[2] - 1}")
+        names_all = list(self.solver.node_names)
+        if nodes is None:
+            cols = list(range(len(names_all)))
+            labels = names_all
+        else:
+            idx = self.solver.node_index
+            cols = []
+            for n in nodes:
+                if n not in idx:
+                    raise self.solver._unknown_node(n, "to_dataframe: ")
+                cols.append(idx[n])
+            labels = list(nodes)
+        df = pd.DataFrame(results[:, cols, int(species)], index=t, columns=labels)
+        df.index.name = f"tijd [{unit}]"
+        return df
 
     def __repr__(self) -> str:
         return (

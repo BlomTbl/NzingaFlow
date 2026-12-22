@@ -653,7 +653,7 @@ class MsxSimulationResult:
     link_names: list[str]
 
     def time_hours(self) -> np.ndarray:
-        return self.time_s / 3600.0
+        return np.asarray(self.time_s, dtype=np.float64) / 3600.0
 
     def node_concentrations(self, species_name: str) -> np.ndarray:
         """
